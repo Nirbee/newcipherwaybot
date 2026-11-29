@@ -179,3 +179,35 @@ async def test_migrated_renew_extends_same_account_and_adopts_plan(uow: UnitOfWo
     assert renewed.status is SubscriptionStatus.ACTIVE
     assert renewed.expire_at is not None and renewed.expire_at > now  # revived + extended
     assert len(fake.users) == 1  # ⭐ no duplicate account minted
+
+
+async def test_pinned_subscription_resolves_against_that_sub(uow: UnitOfWork) -> None:
+    """The Windows app pays for the sub its token proves, not the account's current one; a
+    pin to someone else's sub (or one that can't be extended) falls back to the current."""
+    purchase, _ = _purchase()
+    async with uow:
+        user = await make_user(uow)
+        stranger = await make_user(uow, telegram_id=222)
+        plan_a, _ = await make_plan(uow, code="a", price_minor=30000)
+        plan_b, _ = await make_plan(uow, code="b", price_minor=40000)
+        older = await _add_sub(uow, user, plan_id=plan_a.id, status=SubscriptionStatus.EXPIRED)
+        current = await _add_sub(uow, user, plan_id=plan_b.id, status=SubscriptionStatus.ACTIVE)
+        foreign = await _add_sub(uow, stranger, plan_id=plan_a.id, status=SubscriptionStatus.ACTIVE)
+        gone = await _add_sub(uow, user, plan_id=plan_a.id, status=SubscriptionStatus.DELETED)
+        user.current_subscription_id = current.id
+        await uow.commit()
+        resolve = purchase.resolve_purchase_type
+        assert await resolve(uow, user.id, plan_a.id, subscription_id=older.id) == (
+            PurchaseType.RENEW,
+            older.id,
+        )
+        assert await resolve(uow, user.id, plan_b.id, subscription_id=older.id) == (
+            PurchaseType.CHANGE,
+            older.id,
+        )
+        assert await resolve(uow, user.id, plan_a.id) == (PurchaseType.CHANGE, current.id)
+        for pin in (foreign.id, gone.id):
+            assert await resolve(uow, user.id, plan_a.id, subscription_id=pin) == (
+                PurchaseType.CHANGE,
+                current.id,
+            )

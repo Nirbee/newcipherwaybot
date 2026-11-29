@@ -207,6 +207,7 @@ class SubscriptionService:
         days: int,
         telegram_id: int | None = None,
         adopt_plan: Plan | None = None,
+        paid: bool = False,
     ) -> Subscription:
         """Extend an existing subscription and push the new expiry to the panel.
 
@@ -214,6 +215,11 @@ class SubscriptionService:
         an async lazy-load on the relationship. ``adopt_plan`` tags a plan-less (migrated) sub
         with the purchased plan so it stops looking like a "no plan" row — limits are left as
         they are (extension keeps the user's current setup; a plan switch is a CHANGE).
+
+        ``paid``: the customer paid for this extension (a purchase / autopay). A paid sub is no
+        longer a trial — field bug: router trials paid for kept ``is_trial`` and showed as
+        «Пробная» / «Пробный период до …», with no change bonus. Gifts (admin «продлить»,
+        promo codes, referral days) pass False: extending a trial for free keeps it a trial.
         """
         panel_ref = subscription.panel_ref
         if panel_ref is None:
@@ -236,6 +242,8 @@ class SubscriptionService:
         subscription.expire_at = base + dt.timedelta(days=days)
         subscription.status = SubscriptionStatus.ACTIVE
         subscription.grace_until = None  # paying lifts the grace window; full limits are restored
+        if paid:
+            subscription.is_trial = False
         spec = self._remnawave.build_spec(
             short_id=subscription.short_id,
             telegram_id=telegram_id,

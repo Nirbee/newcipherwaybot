@@ -1,4 +1,5 @@
-"""API for the CipherWay Windows app (``/api/app/v1``) — support chat straight from the app.
+"""API for the CipherWay Windows app (``/api/app/v1``) — support chat and renewal straight
+from the app.
 
 The app knows nothing but the customer's Remnawave subscription link
 ``https://<sub-page>/<token>`` (token = the panel shortUuid), so that token IS the
@@ -15,6 +16,11 @@ thread of THAT subscription (Ticket.channel=APP + subscription_id; the «💻 »
 is just a hint for the admin queue), and the AI is pinned to that subscription and never
 discloses the link. An expired/disabled subscription may still write to support. No CORS:
 the app calls from Electron's main process.
+
+Renewal (``/renew/*``) reuses the site's renew-by-@username flow (cabinet.py) for the token's
+subscription only: the payment is pinned to it, so a customer with several subscriptions
+renews the one the app runs on, not the account's current one. Online methods only (no
+balance / Stars); WEB_CABINET_ENABLED doesn't gate it — the app is its own channel.
 """
 
 from __future__ import annotations
@@ -29,15 +35,24 @@ from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
 
+from src.application.dto.pricing import PurchaseRequest
 from src.application.services.connection import link_token
-from src.core.enums import UserStatus
+from src.core.enums import Currency, PurchaseType, UserStatus
 from src.core.exceptions import RemnawaveAuthError, RemnawaveTransientError
 from src.core.logging import get_logger
 from src.infrastructure.database.models.user import User
 from src.infrastructure.di import AppContainer
 from src.web import support
 from src.web.deps import get_container
+from src.web.routes.cabinet import (
+    _gateway_methods,
+    _pay_with_gateway,
+    _renew_offer,
+    _renew_return_url,
+    _storefront_plan,
+)
 from src.web.routes.cabinet_auth import _client_ip, _rate_limit
 from src.web.routes.panel import resolve_subscription
 from src.web.support import SupportIn
@@ -55,10 +70,21 @@ _FAIL_WINDOW = 600
 _PANEL_RESOLVE_LIMIT = 300  # panel lookups per minute across ALL clients, then 503
 # Requests per minute, per IP and per token: chat polling / text messages / screenshots,
 # LAN Play reads (the LAN tab polls rooms/devices) / LAN changes (see app_lan.py), DevVersion
-# config/upload/delete (app_telemetry.py; uploads have their own per-hour/day caps there).
-_LIMITS = {"get": 30, "post": 10, "photo": 5, "lan": 60, "lan-post": 20, "telemetry": 20}
-# Per-user daily quotas on writes (the owner reads every one of them).
-_DAILY = {"post": 200, "photo": 30}
+# config/upload/delete (app_telemetry.py; uploads have their own per-hour/day caps there),
+# the renewal screen / creating a payment.
+_LIMITS = {
+    "get": 30,
+    "post": 10,
+    "photo": 5,
+    "lan": 60,
+    "lan-post": 20,
+    "telemetry": 20,
+    "renew-get": 20,
+    "renew-pay": 5,
+}
+# Per-user daily quotas on writes (the owner reads every one of them; every payment attempt
+# is a PENDING transaction and an invoice at the provider).
+_DAILY = {"post": 200, "photo": 30, "renew-pay": 30}
 
 
 @dataclass(frozen=True)
@@ -280,3 +306,90 @@ async def support_send_photo(
         return await support.support_send_photo(
             container, ident.user, file, text, app_subscription_id=ident.subscription_id
         )
+
+
+# --- renewal from the app ------------------------------------------------------------------
+
+
+@router.get("/renew/options")
+async def renew_options(
+    ident: AppIdentity = Depends(app_identity("renew-get")),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """The renewal screen for the token's subscription — same data as the site's renew lookup
+    (its plan first, prices for THIS subscription, online methods only) plus the expiry. No
+    nickname / e-mail / phone / balance. ``payment_methods`` is empty when nothing online is
+    enabled — the app then sends the customer to the bot."""
+    async with container.uow() as uow:
+        sub = await uow.subscriptions.get(ident.subscription_id)
+    if sub is None:
+        raise _unauthorized()
+    offer = await _renew_offer(container, ident.user, sub)
+    return {
+        "ok": True,
+        "currency": "RUB",
+        "expire_at": sub.expire_at.isoformat() if sub.expire_at else None,
+        **offer,
+    }
+
+
+class AppRenewPayIn(BaseModel):
+    plan_id: int = Field(..., ge=1, le=2**31 - 1)
+    days: int = Field(..., ge=1, le=3650)
+    method: str = Field(..., min_length=2, max_length=32)
+
+
+@router.post("/renew/pay")
+async def renew_pay(
+    body: AppRenewPayIn,
+    ident: AppIdentity = Depends(app_identity("renew-pay")),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Create a hosted payment renewing (same plan) or switching (another plan — the usual
+    CHANGE rules) the token's subscription; the app opens ``redirect_url`` in the browser.
+    The provider's webhook completes it through the standard pipeline, pinned to this
+    subscription."""
+    if body.method in ("balance", "stars"):
+        raise HTTPException(400, "В приложении оплата только онлайн-способами")  # noqa: RUF001
+    user = ident.user
+    async with container.uow() as uow:
+        methods = _gateway_methods(
+            await uow.payment_gateways.list(), container.gateway_factory.supported()
+        )
+        plan = await uow.plans.get_with_durations(body.plan_id)
+        if plan is None or not _storefront_plan(plan):
+            raise HTTPException(404, "Тариф недоступен")
+        duration = next((d for d in plan.durations if d.days == body.days), None)
+        if duration is None or not any(pr.currency is Currency.RUB for pr in duration.prices):
+            raise HTTPException(400, "У этого тарифа нет такого срока")  # noqa: RUF001
+        ptype, sub_id = await container.purchase.resolve_purchase_type(
+            uow, user.id, plan.id, subscription_id=ident.subscription_id
+        )
+    if not methods:
+        raise HTTPException(400, "Онлайн-оплата сейчас недоступна — продлите подписку в боте")
+    if body.method not in {m["id"] for m in methods}:
+        raise HTTPException(400, "Этот способ оплаты недоступен")
+    if ptype is PurchaseType.NEW or sub_id != ident.subscription_id:
+        # The token's subscription is gone from the panel / deleted: never pay for another one.
+        raise HTTPException(
+            400, "Эту подписку нельзя продлить из приложения — напишите в поддержку"
+        )
+    req = PurchaseRequest(
+        user_id=user.id,
+        plan_id=plan.id,
+        duration_days=body.days,
+        currency=Currency.RUB,
+        purchase_type=ptype,
+        subscription_id=sub_id,
+        pin_subscription=True,
+    )
+    try:
+        return await _pay_with_gateway(
+            container, user, req, body.method, return_url=_renew_return_url(container)
+        )
+    except HTTPException as exc:
+        if exc.status_code == 502:  # provider / panel hiccup — the cabinet's text is English
+            raise HTTPException(
+                502, "Платёжная система не ответила — попробуйте позже или другой способ"
+            ) from exc
+        raise

@@ -21,6 +21,10 @@ class PurchaseRequest:
     purchase_type: PurchaseType = PurchaseType.NEW
     promocode: str | None = None
     subscription_id: int | None = None  # for RENEW / CHANGE
+    # Act on exactly ``subscription_id`` (not the account's current subscription) — kept on the
+    # transaction so fulfilment re-resolves RENEW/CHANGE against the SAME subscription. The
+    # Windows app pays for the one subscription its link token proves.
+    pin_subscription: bool = False
     # Constructor mode (SALES_MODE=constructor): the price comes from these rows instead
     # of plan_durations/plan_prices; plan_id points at the hidden service plan.
     constructor_period_id: int | None = None

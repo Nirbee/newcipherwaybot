@@ -2160,7 +2160,9 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
                     pricing={"duration_days": duration.days, "subscription_id": sub.id},
                 )
             )
-            await c.subscriptions.renew(uow, sub, days=duration.days, telegram_id=user.telegram_id)
+            await c.subscriptions.renew(
+                uow, sub, days=duration.days, telegram_id=user.telegram_id, paid=True
+            )
             await uow.commit()
             await _lifecycle_dm(
                 c,

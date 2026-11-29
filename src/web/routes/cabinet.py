@@ -265,30 +265,38 @@ async def me(
     }
 
 
-async def _plan_items(container: AppContainer, user: User | None = None) -> list[dict[str, Any]]:
+def _storefront_plan(p: Plan) -> bool:
+    """A plan a customer may pick in a storefront (cabinet, site, the Windows app)."""
+    # Personal premium offers are paid via their own link, never shown in a storefront.
+    return p.is_active and not p.is_trial and p.category is not PlanCategory.PREMIUM
+
+
+async def _plan_items(
+    container: AppContainer, user: User | None = None, *, subscription_id: int | None = None
+) -> list[dict[str, Any]]:
     """Catalogue. With a ``user`` the per-duration price is the QUOTED final (personal + promo +
     sale, cap 100%) so the browse price equals the charge (#4); ``base_price_minor`` keeps the
     list price for a strikethrough. Without a user (public/guest) it returns base prices only.
+    ``subscription_id`` prices (and marks ``is_current``) against that subscription of the
+    user instead of the current one — see ``resolve_purchase_type``.
     """
     from src.application.dto.pricing import PurchaseRequest
 
     async with container.uow() as uow:
-        rows = [
-            p
-            for p in await uow.plans.list_with_durations()
-            # Personal premium offers are paid via their own link, never shown in a storefront.
-            if p.is_active and not p.is_trial and p.category is not PlanCategory.PREMIUM
-        ]
+        rows = [p for p in await uow.plans.list_with_durations() if _storefront_plan(p)]
         stars_rate = int(await container.bot_config.value(uow, "STARS_RATE_RUB"))
         current_plan_id: int | None = None
-        if user is not None and user.current_subscription_id:
-            cur = await uow.subscriptions.get(user.current_subscription_id)
+        cur_id = subscription_id or (user.current_subscription_id if user is not None else None)
+        if user is not None and cur_id:
+            cur = await uow.subscriptions.get(cur_id)
             current_plan_id = cur.plan_id if cur else None
         items = []
         for p in sorted(rows, key=lambda p: p.order_index):
             ptype = sub_id = None
             if user is not None:
-                ptype, sub_id = await container.purchase.resolve_purchase_type(uow, user.id, p.id)
+                ptype, sub_id = await container.purchase.resolve_purchase_type(
+                    uow, user.id, p.id, subscription_id=subscription_id
+                )
             durations = []
             for d in p.durations:
                 rub = next((pr.price_minor for pr in d.prices if pr.currency is Currency.RUB), None)
@@ -423,24 +431,30 @@ async def renew_lookup(
             if user is not None and user.current_subscription_id
             else None
         )
-        methods = _gateway_methods(
-            await uow.payment_gateways.list(), container.gateway_factory.supported()
-        )
     if user is None or user.telegram_id is None or sub is None:
         raise HTTPException(
             404,
             "Не нашли подписку у этого пользователя. Проверьте @username — если его меняли, "
             "введите Telegram ID (его показывает бот @userinfobot).",
         )
-    plans = await _plan_items(container, user)
-    # the plan they are on first — renewing it is the usual case
-    plans.sort(key=lambda p: 0 if p.get("id") == sub.plan_id else 1)
     token = jwt_encode(
         {"sub": user.id, "type": "renew"}, container.settings.app.jwt_secret, _RENEW_TTL
     )
+    return {"token": token, "who": _mask_handle(user), **await _renew_offer(container, user, sub)}
+
+
+async def _renew_offer(container: AppContainer, user: User, sub: Any) -> dict[str, Any]:
+    """What a renewal screen shows for ``sub`` (the site's renew-by-@username, the Windows
+    app): its plan, the catalogue priced for THIS subscription with its plan first, and the
+    online methods only. Nothing about the account — no contacts, no balance."""
+    async with container.uow() as uow:
+        methods = _gateway_methods(
+            await uow.payment_gateways.list(), container.gateway_factory.supported()
+        )
+    plans = await _plan_items(container, user, subscription_id=sub.id)
+    # the plan they are on first — renewing it is the usual case
+    plans.sort(key=lambda p: 0 if p.get("id") == sub.plan_id else 1)
     return {
-        "token": token,
-        "who": _mask_handle(user),
         "plan_name": (sub.plan_snapshot or {}).get("name"),
         "current_plan_id": sub.plan_id,
         "active": sub.status.is_usable,
@@ -449,9 +463,15 @@ async def renew_lookup(
     }
 
 
+def _renew_return_url(container: AppContainer) -> str | None:
+    """Where the provider sends the payer back after a renewal: the web cabinet."""
+    base = (container.settings.web.public_url or "").strip().rstrip("/")
+    return f"{base}/web/?renewed=1" if base else None
+
+
 class RenewPayIn(BaseModel):
     token: str = Field(..., min_length=10, max_length=2048)
-    plan_id: int
+    plan_id: int = Field(..., ge=1, le=2**31 - 1)
     days: int = Field(..., ge=1, le=3650)
     method: str = Field(..., min_length=2, max_length=32)
 
@@ -481,9 +501,9 @@ async def renew_pay(
         purchase_type=ptype,
         subscription_id=sub_id,
     )
-    base = (container.settings.web.public_url or "").strip().rstrip("/")
-    return_url = f"{base}/web/?renewed=1" if base else None
-    return await _pay_with_gateway(container, user, req, body.method, return_url=return_url)
+    return await _pay_with_gateway(
+        container, user, req, body.method, return_url=_renew_return_url(container)
+    )
 
 
 @router.get("/public/landing")

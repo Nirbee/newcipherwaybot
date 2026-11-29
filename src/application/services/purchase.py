@@ -142,7 +142,7 @@ class PurchaseService:
         )
 
     async def resolve_purchase_type(
-        self, uow: UnitOfWork, user_id: int, plan_id: int
+        self, uow: UnitOfWork, user_id: int, plan_id: int, *, subscription_id: int | None = None
     ) -> tuple[PurchaseType, int | None]:
         """Decide NEW / RENEW / CHANGE for a plan purchase (shared by bot + mini-app).
 
@@ -154,18 +154,32 @@ class PurchaseService:
         every sub has ``plan_id = NULL``, so the old ``plan_id == plan_id``/``is not None``
         checks fell straight through to NEW for all 273 imported users. Same-or-absent plan ->
         RENEW (extend, keep uuid); a different KNOWN plan -> CHANGE (switch, prorated credit).
+
+        ``subscription_id`` resolves against THAT subscription of the user instead of the
+        current one (the Windows app pays for the subscription its token proves). If it isn't
+        the user's or can't be extended any more, the current subscription decides as usual.
         """
-        user = await uow.users.get(user_id)
-        sub = (
-            await uow.subscriptions.get(user.current_subscription_id)
-            if user is not None and user.current_subscription_id
-            else None
-        )
-        if (
-            sub is not None
-            and sub.panel_ref is not None  # a real panel user we can extend/revive
-            and sub.status is not SubscriptionStatus.DELETED
-        ):
+
+        def extendable(sub: Subscription | None) -> bool:
+            return (
+                sub is not None
+                and sub.panel_ref is not None  # a real panel user we can extend/revive
+                and sub.status is not SubscriptionStatus.DELETED
+            )
+
+        sub = None
+        if subscription_id is not None:
+            pinned = await uow.subscriptions.get(subscription_id)
+            if extendable(pinned) and pinned is not None and pinned.user_id == user_id:
+                sub = pinned
+        if sub is None:
+            user = await uow.users.get(user_id)
+            sub = (
+                await uow.subscriptions.get(user.current_subscription_id)
+                if user is not None and user.current_subscription_id
+                else None
+            )
+        if sub is not None and extendable(sub):
             if sub.plan_id is not None and sub.plan_id != plan_id:
                 return PurchaseType.CHANGE, sub.id
             return PurchaseType.RENEW, sub.id  # same plan OR plan-less (migrated) -> extend
@@ -189,7 +203,12 @@ class PurchaseService:
         # tap's sub instead of orphaning it. Traffic top-ups keep their type (resolve only knows
         # NEW/RENEW/CHANGE); the lock still serializes them.
         if req.purchase_type is not PurchaseType.TRAFFIC_TOPUP:
-            ptype, sub_id = await self.resolve_purchase_type(uow, req.user_id, req.plan_id)
+            ptype, sub_id = await self.resolve_purchase_type(
+                uow,
+                req.user_id,
+                req.plan_id,
+                subscription_id=req.subscription_id if req.pin_subscription else None,
+            )
             req = replace(req, purchase_type=ptype, subscription_id=sub_id)
         txn, quote = await self.start(uow, req)
         if quote.is_free:
@@ -225,6 +244,7 @@ class PurchaseService:
         # lock — this closes the same hole on the webhook/Stars fulfilment path.
         purchase_type = txn.purchase_type or PurchaseType.NEW
         subscription_id = pricing.get("subscription_id")
+        pinned = pricing.get("pinned_subscription_id")  # paid for ONE subscription (the app)
         # Lock the user row for EVERY fulfilment, topups included: two webhooks for two paid
         # traffic packs settle on separate workers, and the topup branch does an unlocked
         # read-modify-write of traffic_limit_bytes (+= pack) — without the lock both read the
@@ -232,7 +252,7 @@ class PurchaseService:
         await uow.users.lock_for_update(txn.user_id)
         if purchase_type is not PurchaseType.TRAFFIC_TOPUP:
             purchase_type, subscription_id = await self.resolve_purchase_type(
-                uow, txn.user_id, plan.id
+                uow, txn.user_id, plan.id, subscription_id=int(pinned) if pinned else None
             )
         req = PurchaseRequest(
             user_id=txn.user_id,
@@ -248,7 +268,9 @@ class PurchaseService:
             traffic_limit_bytes=pricing.get("traffic_limit_bytes"),
             device_limit=pricing.get("device_limit"),
         )
-        subscription = await self._provision(uow, user=user, plan=plan, req=req)
+        # Money actually came in (not a 100%-off promo purchase): a renewed trial is paid now.
+        paid = txn.amount_minor > 0
+        subscription = await self._provision(uow, user=user, plan=plan, req=req, paid=paid)
         self._subscriptions.apply_purchase_discount_reset(user, req.purchase_type)
         sale_id = (txn.pricing or {}).get("sale_campaign_id")
         if sale_id:
@@ -271,7 +293,7 @@ class PurchaseService:
         return subscription
 
     async def _provision(
-        self, uow: UnitOfWork, *, user: Any, plan: Any, req: PurchaseRequest
+        self, uow: UnitOfWork, *, user: Any, plan: Any, req: PurchaseRequest, paid: bool = True
     ) -> Subscription:
         """Route fulfilment by purchase type so a paid RENEW/CHANGE never mints a duplicate."""
         if req.purchase_type is PurchaseType.NEW:
@@ -296,6 +318,7 @@ class PurchaseService:
                 days=req.duration_days,
                 telegram_id=user.telegram_id,
                 adopt_plan=plan if sub.plan_id is None else None,
+                paid=paid,  # a paid renewal of a trial (a router one, say) ends the trial
             )
         if req.purchase_type is PurchaseType.CHANGE:
             if req.subscription_id is None:
@@ -333,7 +356,7 @@ class PurchaseService:
 
     @staticmethod
     def _pricing_snapshot(req: PurchaseRequest, quote: PriceQuote) -> dict[str, Any]:
-        return {
+        snapshot: dict[str, Any] = {
             "plan_id": req.plan_id,
             "duration_days": req.duration_days,
             "internal_squads": list(req.internal_squads),
@@ -349,3 +372,6 @@ class PurchaseService:
             "device_limit": req.device_limit,
             "sale_campaign_id": quote.sale_campaign_id,
         }
+        if req.pin_subscription and req.subscription_id is not None:
+            snapshot["pinned_subscription_id"] = req.subscription_id
+        return snapshot
