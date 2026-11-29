@@ -526,9 +526,14 @@ REGISTRY: tuple[ParamSpec, ...] = (
         "Приложение для Windows (ссылка)",
         "Windows app link",
         "Ссылка на скачивание вашего приложения для Windows — подставляется в письма "
-        "покупателям ({windows_app}). Пусто — в письме советуем Happ или Hiddify.",
-        "Download link of your Windows app — used in buyer e-mails ({windows_app}). "
-        "Empty — the e-mail suggests Happ or Hiddify.",
+        "покупателям ({windows_app}) и в кнопку «Скачать для Windows» на сайте и в "
+        "веб-кабинете. Пусто — ссылка на копию приложения на этом сервере "
+        "(<адрес>/download/windows); если копирование выключено (WEB__WIN_APP_REPO пуст) — "
+        "в письме советуем Happ или Hiddify, а кнопки нет.",
+        "Download link of your Windows app — used in buyer e-mails ({windows_app}) and the "
+        "«Download for Windows» button of the site and the web cabinet. Empty — this server's "
+        "mirror (<url>/download/windows); with the mirror off (empty WEB__WIN_APP_REPO) the "
+        "e-mail suggests Happ or Hiddify and there's no button.",
     ),
     _p("SMTP_HOST", C.INTERFACE, STR, "", "SMTP хост", "SMTP host"),
     _p("SMTP_PORT", C.INTERFACE, INT, 587, "SMTP порт", "SMTP port"),

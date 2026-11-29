@@ -106,6 +106,8 @@ ignore = ["B008"]  # FastAPI Depends() in defaults
 "src/infrastructure/services/lan.py" = ["RUF001"]
 "src/web/routes/app_lan.py" = ["RUF001"]
 "tests/integration/test_app_lan_api.py" = ["RUF001", "RUF002", "RUF003"]
+# RU admin alerts of the Windows-app downloads mirror.
+"src/infrastructure/services/win_app.py" = ["RUF001"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["src"]

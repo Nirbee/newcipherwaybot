@@ -37,6 +37,7 @@ textarea { resize: vertical; font-family: inherit; line-height: 1.4; }
   cursor: pointer; margin-top: 12px; transition: filter .15s, transform .05s;
 }
 .btn:active { transform: translateY(1px); }
+a.btn { display: block; box-sizing: border-box; text-align: center; text-decoration: none; }
 .btn:disabled { opacity: .5; cursor: default; }
 .btn.primary { background: var(--acc); color: #fff; }
 .btn.ghost { background: transparent; color: var(--fg); border: 1px solid var(--line); }

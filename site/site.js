@@ -12,7 +12,7 @@
 
   var RU = {
     navPlans: "Тарифы", navFeatures: "Возможности", navFaq: "Вопросы", cabinet: "Личный кабинет",
-    navSupport: "Поддержка", supportTelegram: "Написать в Telegram",
+    navSupport: "Поддержка", supportTelegram: "Написать в Telegram", windowsApp: "Скачать для Windows",
     buy: "Купить подписку", statusOn: "Защита включена", daysShort: "дней", speed: "Скорость",
     plansTitle: "Тарифы", plansSub: "Оплата картой, СБП, криптой или Telegram Stars",
     featuresTitle: "Почему мы", faqTitle: "Частые вопросы", ctaBand: "Готовы подключиться?",
@@ -22,7 +22,7 @@
   };
   var EN = {
     navPlans: "Plans", navFeatures: "Features", navFaq: "FAQ", cabinet: "Account",
-    navSupport: "Support", supportTelegram: "Message us on Telegram",
+    navSupport: "Support", supportTelegram: "Message us on Telegram", windowsApp: "Download for Windows",
     buy: "Get a plan", statusOn: "Protected", daysShort: "days", speed: "Speed",
     plansTitle: "Plans", plansSub: "Pay by card, SBP, crypto or Telegram Stars",
     featuresTitle: "Why us", faqTitle: "FAQ", ctaBand: "Ready to connect?",
@@ -225,6 +225,14 @@
     if (tg) {
       tg.hidden = !sup.telegram;
       if (sup.telegram) tg.href = sup.telegram;
+    }
+    // «Скачать для Windows»: our /download/windows (or the owner's WINDOWS_APP_URL).
+    var win = $("#footWindows");
+    var winUrl = String(cfg.windows_app_url || "");
+    var winOk = /^(\/(?![\/\\])|https:\/\/)/.test(winUrl);
+    if (win) {
+      win.hidden = !winOk;
+      if (winOk) win.href = winUrl;
     }
   }
 

@@ -272,18 +272,27 @@ def _storefront_plan(p: Plan) -> bool:
 
 
 async def _plan_items(
-    container: AppContainer, user: User | None = None, *, subscription_id: int | None = None
+    container: AppContainer,
+    user: User | None = None,
+    *,
+    subscription_id: int | None = None,
+    category: PlanCategory | None = None,
 ) -> list[dict[str, Any]]:
     """Catalogue. With a ``user`` the per-duration price is the QUOTED final (personal + promo +
     sale, cap 100%) so the browse price equals the charge (#4); ``base_price_minor`` keeps the
     list price for a strikethrough. Without a user (public/guest) it returns base prices only.
     ``subscription_id`` prices (and marks ``is_current``) against that subscription of the
-    user instead of the current one — see ``resolve_purchase_type``.
+    user instead of the current one — see ``resolve_purchase_type``. ``category`` keeps only
+    the plans of that storefront bucket (the Windows app: a router sub sees router plans only).
     """
     from src.application.dto.pricing import PurchaseRequest
 
     async with container.uow() as uow:
-        rows = [p for p in await uow.plans.list_with_durations() if _storefront_plan(p)]
+        rows = [
+            p
+            for p in await uow.plans.list_with_durations()
+            if _storefront_plan(p) and (category is None or p.category is category)
+        ]
         stars_rate = int(await container.bot_config.value(uow, "STARS_RATE_RUB"))
         current_plan_id: int | None = None
         cur_id = subscription_id or (user.current_subscription_id if user is not None else None)
@@ -443,15 +452,18 @@ async def renew_lookup(
     return {"token": token, "who": _mask_handle(user), **await _renew_offer(container, user, sub)}
 
 
-async def _renew_offer(container: AppContainer, user: User, sub: Any) -> dict[str, Any]:
+async def _renew_offer(
+    container: AppContainer, user: User, sub: Any, *, category: PlanCategory | None = None
+) -> dict[str, Any]:
     """What a renewal screen shows for ``sub`` (the site's renew-by-@username, the Windows
     app): its plan, the catalogue priced for THIS subscription with its plan first, and the
-    online methods only. Nothing about the account — no contacts, no balance."""
+    online methods only. Nothing about the account — no contacts, no balance. ``category``
+    narrows the catalogue to one storefront bucket (see ``_plan_items``)."""
     async with container.uow() as uow:
         methods = _gateway_methods(
             await uow.payment_gateways.list(), container.gateway_factory.supported()
         )
-    plans = await _plan_items(container, user, subscription_id=sub.id)
+    plans = await _plan_items(container, user, subscription_id=sub.id, category=category)
     # the plan they are on first — renewing it is the usual case
     plans.sort(key=lambda p: 0 if p.get("id") == sub.plan_id else 1)
     return {
@@ -513,12 +525,13 @@ async def public_landing(container: AppContainer = Depends(get_container)) -> di
     «Личный кабинет» button points (the web auth window or the Telegram bot). «Поддержка»
     leads to the web cabinet's chat (login first) and, when support has a Telegram account,
     also to «Написать в Telegram» — there is no anonymous ticket form (spam)."""
-    from src.infrastructure.services.user_mail import support_username
+    from src.infrastructure.services.user_mail import support_username, windows_app_url
 
     async with container.uow() as uow:
         cfg = container.bot_config
         miniapp = await uow.miniapp.get_or_create()
         landing = dict((miniapp.ui or {}).get("landing") or {})
+        windows_app = await windows_app_url(container, uow, relative=True)
         web_enabled = bool(await cfg.value(uow, "WEB_CABINET_ENABLED"))
         bot_username = str(await cfg.value(uow, "BOT_USERNAME") or "")
         support_telegram = await support_username(container, uow)
@@ -548,6 +561,8 @@ async def public_landing(container: AppContainer = Depends(get_container)) -> di
         # The cabinet's support chat (/web/#support) exists only with the web cabinet on.
         "support_web": web_enabled,
         "support_telegram": support_telegram,
+        # «Скачать для Windows» in the footer; "" — no button.
+        "windows_app_url": windows_app,
         "currency": "RUB",
         "plans": await _plan_items(container),
     }
@@ -1277,7 +1292,7 @@ async def traffic(
 async def app_config(container: AppContainer = Depends(get_container)) -> dict[str, Any]:
     """Public theming config (no auth) so the shell can paint before initData checks."""
     from src.infrastructure.services.oauth import PROVIDER_NAMES
-    from src.infrastructure.services.user_mail import support_username
+    from src.infrastructure.services.user_mail import support_username, windows_app_url
 
     async with container.uow() as uow:
         miniapp = await uow.miniapp.get_or_create()
@@ -1292,6 +1307,7 @@ async def app_config(container: AppContainer = Depends(get_container)) -> dict[s
         ]
         # Public anyway (the site shows it): the web cabinet's «Написать в Telegram».
         support_telegram = await support_username(container, uow)
+        windows_app = await windows_app_url(container, uow, relative=True)
         await uow.commit()
     return {
         "template": miniapp.template,
@@ -1301,6 +1317,8 @@ async def app_config(container: AppContainer = Depends(get_container)) -> dict[s
         "published_at": miniapp.published_at.isoformat() if miniapp.published_at else None,
         "oauth_providers": oauth_providers,
         "support_telegram": support_telegram,
+        # «Скачать для Windows» in the web cabinet's «Подключение»; "" — no button.
+        "windows_app_url": windows_app,
     }
 
 

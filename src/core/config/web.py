@@ -40,11 +40,22 @@ class WebSettings(BaseModel):
     geoip_dir: str = "/app/geoip"
     # false -> never download (put dbip-asn-lite.mmdb / dbip-city-lite.mmdb there yourself).
     geoip_download: bool = True
+    # Windows app downloads mirror: the worker copies the latest GitHub release of this repo
+    # (owner/name; electron-updater's latest.yml + setup.exe + .blockmap) into ``win_app_dir``
+    # every 10 min; Caddy serves the folder at /download/win/, /download/windows redirects to
+    # the current installer. Empty repo -> off (/download/windows then answers 404).
+    win_app_repo: str = "Nirbee/CipherWay"
+    win_app_dir: str = "/app/downloads/win"
 
     @field_validator("public_url", mode="before")
     @classmethod
     def _strip_url(cls, v: object) -> object:
         return v.strip().rstrip("/") if isinstance(v, str) else v
+
+    @field_validator("win_app_repo", mode="before")
+    @classmethod
+    def _strip_repo(cls, v: object) -> object:
+        return v.strip().strip("/") if isinstance(v, str) else v
 
     @field_validator("cors_origins", mode="before")
     @classmethod

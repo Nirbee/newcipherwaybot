@@ -61,6 +61,13 @@ services:
 
   web:
     <<: *app
+    # Same as x-app plus the Windows app mirror read-only (/download/windows reads latest.yml) (YAML merge can't append to a list).
+    volumes:
+      - uploads:/app/uploads
+      - backups:/app/backups
+      - update-signals:/app/update-signals
+      - geoip:/app/geoip
+      - downloads:/app/downloads:ro
     environment:
       RUN_MIGRATIONS: "true"
     command: ["uvicorn", "src.web.app:app", "--host", "0.0.0.0", "--port", "8080"]
@@ -99,6 +106,13 @@ services:
 
   worker:
     <<: *app
+    # Same as x-app plus the Windows app mirror — ONLY the worker writes it (sync_windows_app); Caddy serves it ro (YAML merge can't append to a list).
+    volumes:
+      - uploads:/app/uploads
+      - backups:/app/backups
+      - update-signals:/app/update-signals
+      - geoip:/app/geoip
+      - downloads:/app/downloads
     # The broker acks on pickup, so a SIGKILL mid-task LOSES the message (a verified payment).
     # taskiq waits for in-flight tasks on SIGTERM; give it room to outlast the payment task's
     # in-task backoff (~85s worst case) instead of docker's default 10s.
@@ -176,9 +190,12 @@ services:
       - "443:443"
     environment:
       DOMAIN: ${DOMAIN:-:80}
+      # More domains for the same site (space-separated); empty = none.
+      EXTRA_DOMAINS: ${EXTRA_DOMAINS:-}
       ACME_EMAIL: ${ACME_EMAIL:-}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - downloads:/srv/downloads:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
@@ -193,3 +210,4 @@ volumes:
   # Shared signal dir: web drops an update-request file, the updater picks it up.
   update-signals:
   geoip:
+  downloads:

@@ -74,8 +74,27 @@ async def brand_title(uow: UnitOfWork) -> str:
     return str(getattr(row, "title", "") or "").strip() or _DEFAULT_BRAND
 
 
-async def windows_app_text(container: AppContainer, uow: UnitOfWork, brand: str) -> str:
+async def windows_app_url(
+    container: AppContainer, uow: UnitOfWork, *, relative: bool = False
+) -> str:
+    """Download link of the owner's Windows app: WINDOWS_APP_URL, else — while the server
+    mirrors the app (WEB__WIN_APP_REPO) — its permanent ``/download/windows`` link (absolute
+    from WEB__PUBLIC_URL; ``relative`` for our own pages on any of our domains). "" — none."""
+    from src.infrastructure.services.win_app import DOWNLOAD_PATH
+
     url = str(await container.bot_config.value(uow, "WINDOWS_APP_URL") or "").strip()
+    if url:
+        return url
+    web = container.settings.web
+    if not web.win_app_repo:
+        return ""
+    if relative:
+        return DOWNLOAD_PATH
+    return f"{web.public_url}{DOWNLOAD_PATH}" if web.public_url else ""
+
+
+async def windows_app_text(container: AppContainer, uow: UnitOfWork, brand: str) -> str:
+    url = await windows_app_url(container, uow)
     return f"наше приложение {brand}: {url}" if url else "Happ или Hiddify"
 
 

@@ -1504,6 +1504,17 @@ async def refresh_geoip() -> dict[str, str]:
     return await refresh_if_due(get_container())
 
 
+@broker.task(schedule=[{"cron": "*/10 * * * *"}])
+async def sync_windows_app() -> dict[str, str]:
+    """Every 10 min: mirror the latest GitHub release of the Windows app (latest.yml + setup.exe
+    + .blockmap) into the downloads volume Caddy serves at /download/win/. An unchanged release
+    costs one conditional API request (304); errors are retried on the next tick, and an hour of
+    them in a row alerts the admins (see infrastructure/services/win_app.py)."""
+    from src.infrastructure.services.win_app import sync_if_enabled
+
+    return await sync_if_enabled(get_container())
+
+
 @broker.task(schedule=[{"cron": "*/5 * * * *"}])
 async def send_winback_offers() -> int:
     """Win-back funnel (screen 08): N days after a subscription expired, message the user

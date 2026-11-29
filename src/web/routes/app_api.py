@@ -20,7 +20,10 @@ the app calls from Electron's main process.
 Renewal (``/renew/*``) reuses the site's renew-by-@username flow (cabinet.py) for the token's
 subscription only: the payment is pinned to it, so a customer with several subscriptions
 renews the one the app runs on, not the account's current one. Online methods only (no
-balance / Stars); WEB_CABINET_ENABLED doesn't gate it — the app is its own channel.
+balance / Stars); WEB_CABINET_ENABLED doesn't gate it — the app is its own channel. Only plans
+of the subscription's own storefront bucket are offered/payable: a router subscription renews
+or switches between router plans only, an app one (or a plan-less migrated one) between app
+plans — a switch across buckets would hand the router an app plan's squads/limits.
 """
 
 from __future__ import annotations
@@ -39,7 +42,7 @@ from pydantic import BaseModel, Field
 
 from src.application.dto.pricing import PurchaseRequest
 from src.application.services.connection import link_token
-from src.core.enums import Currency, PurchaseType, UserStatus
+from src.core.enums import Currency, PlanCategory, PurchaseType, UserStatus
 from src.core.exceptions import RemnawaveAuthError, RemnawaveTransientError
 from src.core.logging import get_logger
 from src.infrastructure.database.models.user import User
@@ -311,6 +314,13 @@ async def support_send_photo(
 # --- renewal from the app ------------------------------------------------------------------
 
 
+async def _sub_category(uow: Any, sub: Any) -> PlanCategory:
+    """The storefront bucket of the subscription's plan — the only plans the app offers for it.
+    A plan-less (migrated) subscription counts as an app one."""
+    plan = await uow.plans.get(sub.plan_id) if sub.plan_id is not None else None
+    return plan.category if plan is not None else PlanCategory.APP
+
+
 @router.get("/renew/options")
 async def renew_options(
     ident: AppIdentity = Depends(app_identity("renew-get")),
@@ -322,9 +332,10 @@ async def renew_options(
     enabled — the app then sends the customer to the bot."""
     async with container.uow() as uow:
         sub = await uow.subscriptions.get(ident.subscription_id)
-    if sub is None:
+        category = await _sub_category(uow, sub) if sub is not None else None
+    if sub is None or category is None:
         raise _unauthorized()
-    offer = await _renew_offer(container, ident.user, sub)
+    offer = await _renew_offer(container, ident.user, sub, category=category)
     return {
         "ok": True,
         "currency": "RUB",
@@ -345,10 +356,10 @@ async def renew_pay(
     ident: AppIdentity = Depends(app_identity("renew-pay")),
     container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
-    """Create a hosted payment renewing (same plan) or switching (another plan — the usual
-    CHANGE rules) the token's subscription; the app opens ``redirect_url`` in the browser.
-    The provider's webhook completes it through the standard pipeline, pinned to this
-    subscription."""
+    """Create a hosted payment renewing (same plan) or switching (another plan of the same
+    category — the usual CHANGE rules) the token's subscription; the app opens
+    ``redirect_url`` in the browser. The provider's webhook completes it through the standard
+    pipeline, pinned to this subscription."""
     if body.method in ("balance", "stars"):
         raise HTTPException(400, "В приложении оплата только онлайн-способами")  # noqa: RUF001
     user = ident.user
@@ -357,7 +368,9 @@ async def renew_pay(
             await uow.payment_gateways.list(), container.gateway_factory.supported()
         )
         plan = await uow.plans.get_with_durations(body.plan_id)
-        if plan is None or not _storefront_plan(plan):
+        sub = await uow.subscriptions.get(ident.subscription_id)
+        category = await _sub_category(uow, sub) if sub is not None else None
+        if plan is None or not _storefront_plan(plan) or plan.category is not category:
             raise HTTPException(404, "Тариф недоступен")
         duration = next((d for d in plan.durations if d.days == body.days), None)
         if duration is None or not any(pr.currency is Currency.RUB for pr in duration.prices):

@@ -87,6 +87,8 @@ function brand() {
 let oauthProviders = [];
 // Telegram username of support (bot or account) — «Написать в Telegram» in the support tab.
 let supportTelegram = "";
+// «Скачать для Windows» in «Подключение»: /download/windows or the owner's WINDOWS_APP_URL.
+let windowsAppUrl = "";
 async function loadBrand() {
   try {
     const c = await api("GET", `${C}/config`);
@@ -95,6 +97,7 @@ async function loadBrand() {
       document.title = brandTitle;
     }
     if (c && c.support_telegram) supportTelegram = String(c.support_telegram).replace(/[^A-Za-z0-9_]/g, "");
+    if (c && /^(\/(?![\/\\])|https:\/\/)/.test(String(c.windows_app_url || ""))) windowsAppUrl = String(c.windows_app_url);
     if (c && Array.isArray(c.oauth_providers)) {
       oauthProviders = c.oauth_providers;
       render();
@@ -536,6 +539,7 @@ async function cabinetView() {
       el("div", { class: "hint" }, "Вставь ссылку в Happ / v2RayTun / Hiddify:"),
       el("div", { class: "sublink" }, sub.subscription_url),
       el("button", { class: "btn ghost", onclick: () => { navigator.clipboard.writeText(sub.subscription_url); toast("Ссылка скопирована"); } }, "Скопировать ссылку"),
+      windowsAppUrl ? el("a", { class: "btn ghost", href: windowsAppUrl, target: "_blank", rel: "noopener" }, "Скачать для Windows") : null,
     ]));
   }
 

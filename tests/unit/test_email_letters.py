@@ -113,7 +113,7 @@ def env(uow: UnitOfWork, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         settings=SimpleNamespace(
             app=SimpleNamespace(jwt_secret=JWT_SECRET),
             bot=SimpleNamespace(token="42:TEST"),
-            web=SimpleNamespace(public_url="https://cabinet.example.ru"),
+            web=SimpleNamespace(public_url="https://cabinet.example.ru", win_app_repo=""),
         ),
     )
     monkeypatch.setattr(tasks, "get_container", lambda: cast("object", container))

@@ -342,3 +342,114 @@ async def test_a_subscription_that_cannot_be_extended_is_not_paid_for(
     assert res.json()["detail"].startswith("Эту подписку нельзя продлить из приложения")
     async with container.uow() as uow:
         assert list(await uow.transactions.list(user_id=user_id)) == []
+
+
+async def _router_catalogue(container: ApiTestContainer) -> dict[str, int]:
+    """App plans plus two router family variants (2 and 4 phones besides the router)."""
+    plans = await _catalogue(container)
+    async with container.uow() as uow:
+        small, _ = await make_plan(uow, code="r2", name="Роутер + 2", price_minor=40000)
+        big, _ = await make_plan(uow, code="r4", name="Роутер + 4", price_minor=60000)
+        small.category = big.category = PlanCategory.ROUTER
+        small.device_limit, big.device_limit = 3, 5
+        await uow.commit()
+        return plans | {"router": small.id, "router_big": big.id}
+
+
+async def test_router_subscription_sees_and_pays_router_plans_only(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    """A router customer can't switch the router's subscription to an app plan from the app
+    (another bucket's squads/limits would break the router) — router plans only, switching
+    between the family variants is the usual CHANGE."""
+    http, container = client
+    plans = await _router_catalogue(container)
+    user_id, sub_id = await _customer(container, "RtrTok12345678", plans["router"])
+    await _gateways(container, PaymentGatewayType.YOOKASSA)
+    container.gateway_factory = _StubFactory(_StubGateway())  # type: ignore[assignment]
+
+    body = (await http.get(OPTIONS, headers=_h("RtrTok12345678"))).json()
+    assert [p["id"] for p in body["items"]] == [plans["router"], plans["router_big"]]
+    assert {p["category"] for p in body["items"]} == {"router"}
+
+    for app_plan in (plans["current"], plans["other"]):
+        _reset_limits(container)
+        res = await http.post(
+            PAY,
+            headers=_h("RtrTok12345678"),
+            json={"plan_id": app_plan, "days": 30, "method": "yookassa"},
+        )
+        assert res.status_code == 404 and res.json()["detail"] == "Тариф недоступен"
+    async with container.uow() as uow:
+        assert list(await uow.transactions.list(user_id=user_id)) == []
+
+    _reset_limits(container)
+    res = await http.post(
+        PAY,
+        headers=_h("RtrTok12345678"),
+        json={"plan_id": plans["router_big"], "days": 30, "method": "yookassa"},
+    )
+    assert res.status_code == 200, res.text
+    await _complete(container, user_id)
+    async with container.uow() as uow:
+        sub = await uow.subscriptions.get(sub_id)
+        (txn,) = await uow.transactions.list(user_id=user_id)
+    assert txn.purchase_type is PurchaseType.CHANGE
+    assert sub is not None and sub.plan_id == plans["router_big"] and sub.device_limit == 5
+
+
+async def test_app_subscription_never_sees_or_pays_router_plans(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    plans = await _router_catalogue(container)
+    user_id, _ = await _customer(container, "AppTok12345678", plans["current"])
+    await _gateways(container, PaymentGatewayType.YOOKASSA)
+    container.gateway_factory = _StubFactory(_StubGateway())  # type: ignore[assignment]
+
+    body = (await http.get(OPTIONS, headers=_h("AppTok12345678"))).json()
+    assert [p["id"] for p in body["items"]] == [plans["current"], plans["other"]]
+    res = await http.post(
+        PAY,
+        headers=_h("AppTok12345678"),
+        json={"plan_id": plans["router"], "days": 30, "method": "yookassa"},
+    )
+    assert res.status_code == 404 and res.json()["detail"] == "Тариф недоступен"
+    async with container.uow() as uow:
+        assert list(await uow.transactions.list(user_id=user_id)) == []
+
+
+async def test_migrated_subscription_without_plan_counts_as_app(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    """A plan-less (migrated) subscription: app plans only; paying one RENEWs it."""
+    http, container = client
+    plans = await _router_catalogue(container)
+    user_id, sub_id = await _sub(container, "MigTok12345678", tg=5600003)
+    async with container.uow() as uow:
+        sub = await uow.subscriptions.get(sub_id)
+        assert sub is not None
+        sub.plan_id = None
+        await uow.commit()
+    await _gateways(container, PaymentGatewayType.YOOKASSA)
+    container.gateway_factory = _StubFactory(_StubGateway())  # type: ignore[assignment]
+
+    body = (await http.get(OPTIONS, headers=_h("MigTok12345678"))).json()
+    assert body["current_plan_id"] is None
+    assert {p["id"] for p in body["items"]} == {plans["current"], plans["other"]}
+    res = await http.post(
+        PAY,
+        headers=_h("MigTok12345678"),
+        json={"plan_id": plans["router"], "days": 30, "method": "yookassa"},
+    )
+    assert res.status_code == 404
+    _reset_limits(container)
+    res = await http.post(
+        PAY,
+        headers=_h("MigTok12345678"),
+        json={"plan_id": plans["current"], "days": 30, "method": "yookassa"},
+    )
+    assert res.status_code == 200, res.text
+    async with container.uow() as uow:
+        (txn,) = await uow.transactions.list(user_id=user_id)
+    assert txn.purchase_type is PurchaseType.RENEW

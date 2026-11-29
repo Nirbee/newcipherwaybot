@@ -32,6 +32,7 @@ from src.web.routes import (
     cabinet_auth,
     cabinet_link,
     cabinet_routers,
+    downloads,
     health,
     panel,
     payments,
@@ -195,6 +196,7 @@ def create_app() -> FastAPI:
     app.include_router(app_telemetry.router)  # Windows app: DevVersion diagnostics reports
     app.include_router(agent.router)
     app.include_router(agent.short_router)
+    app.include_router(downloads.router)  # /download/windows -> the current Windows installer
 
     @app.get("/dl", response_class=HTMLResponse)
     async def _deep_link_redirect(to: str, request: Request, sig: str = "") -> HTMLResponse:
