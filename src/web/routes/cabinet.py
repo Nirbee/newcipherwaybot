@@ -71,6 +71,20 @@ GIB = 1024**3
 # can never drift apart.
 
 
+# Shown when the admin left a gateway's display name empty (not the bare id «yookassa»).
+_GATEWAY_LABELS = {
+    "yookassa": "Банковская карта (ЮKassa)",
+    "yoomoney": "ЮMoney",
+    "robokassa": "Robokassa",
+    "platega": "Platega",
+    "cryptobot": "CryptoBot",
+    "cryptomus": "Cryptomus",
+    "heleket": "Heleket",
+    "freekassa": "FreeKassa",
+    "cloudpayments": "Банковская карта (CloudPayments)",
+}
+
+
 def _gateway_methods(gateways: Iterable[Any], supported: Iterable[Any]) -> list[dict[str, str]]:
     """Online payment methods for the cabinet, expanding a form-routable gateway (Platega)
     into one entry per enabled method — id ``"platega@sbp"``, label ``"Platega · СБП"``."""
@@ -82,7 +96,7 @@ def _gateway_methods(gateways: Iterable[Any], supported: Iterable[Any]) -> list[
             g.is_active and g.type in supported and g.type.value not in ("manual", "telegram_stars")
         ):
             continue
-        name = g.display_name or g.type.value
+        name = g.display_name or _GATEWAY_LABELS.get(g.type.value, g.type.value)
         options = gateway_form_options(g.type, (g.settings or {}).get("enabled_forms"))
         if options:
             out.extend(

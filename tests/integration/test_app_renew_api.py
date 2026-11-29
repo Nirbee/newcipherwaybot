@@ -356,6 +356,15 @@ async def _router_catalogue(container: ApiTestContainer) -> dict[str, int]:
         return plans | {"router": small.id, "router_big": big.id}
 
 
+async def _attach_router(container: ApiTestContainer, sub_id: int) -> None:
+    """A router riding on the subscription — what makes it a router one for the app."""
+    from src.infrastructure.database.models.router_device import RouterDevice
+
+    async with container.uow() as uow:
+        uow.session.add(RouterDevice(token_hash="r" * 64, label="home", subscription_id=sub_id))
+        await uow.commit()
+
+
 async def test_router_subscription_sees_and_pays_router_plans_only(
     client: tuple[httpx.AsyncClient, ApiTestContainer],
 ) -> None:
@@ -365,6 +374,7 @@ async def test_router_subscription_sees_and_pays_router_plans_only(
     http, container = client
     plans = await _router_catalogue(container)
     user_id, sub_id = await _customer(container, "RtrTok12345678", plans["router"])
+    await _attach_router(container, sub_id)
     await _gateways(container, PaymentGatewayType.YOOKASSA)
     container.gateway_factory = _StubFactory(_StubGateway())  # type: ignore[assignment]
 
@@ -453,3 +463,40 @@ async def test_migrated_subscription_without_plan_counts_as_app(
     async with container.uow() as uow:
         (txn,) = await uow.transactions.list(user_id=user_id)
     assert txn.purchase_type is PurchaseType.RENEW
+
+
+async def test_router_plan_without_a_router_gets_app_plans(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    """A subscription carrying a router plan but no router attached (a tested router purchase,
+    an admin pick) is an app subscription for the app: app plans only, a switch is a CHANGE."""
+    http, container = client
+    plans = await _router_catalogue(container)
+    user_id, sub_id = await _customer(container, "NoRtrTok123456", plans["router"])
+    await _gateways(container, PaymentGatewayType.YOOKASSA)
+    container.gateway_factory = _StubFactory(_StubGateway())  # type: ignore[assignment]
+
+    body = (await http.get(OPTIONS, headers=_h("NoRtrTok123456"))).json()
+    assert {p["category"] for p in body["items"]} == {"app"}
+    assert plans["router"] not in [p["id"] for p in body["items"]]
+    assert body["payment_methods"][0]["label"] != "yookassa"
+
+    res = await http.post(
+        PAY,
+        headers=_h("NoRtrTok123456"),
+        json={"plan_id": plans["router"], "days": 30, "method": "yookassa"},
+    )
+    assert res.status_code == 404
+    _reset_limits(container)
+    res = await http.post(
+        PAY,
+        headers=_h("NoRtrTok123456"),
+        json={"plan_id": plans["current"], "days": 30, "method": "yookassa"},
+    )
+    assert res.status_code == 200, res.text
+    await _complete(container, user_id)
+    async with container.uow() as uow:
+        (txn,) = await uow.transactions.list(user_id=user_id)
+        sub = await uow.subscriptions.get(sub_id)
+    assert txn.purchase_type is PurchaseType.CHANGE
+    assert sub is not None and sub.plan_id == plans["current"]

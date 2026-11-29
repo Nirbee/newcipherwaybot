@@ -315,10 +315,14 @@ async def support_send_photo(
 
 
 async def _sub_category(uow: Any, sub: Any) -> PlanCategory:
-    """The storefront bucket of the subscription's plan — the only plans the app offers for it.
-    A plan-less (migrated) subscription counts as an app one."""
-    plan = await uow.plans.get(sub.plan_id) if sub.plan_id is not None else None
-    return plan.category if plan is not None else PlanCategory.APP
+    """The storefront bucket the app offers for the subscription: ROUTER plans only when a
+    router is actually attached to it (router_devices), APP plans otherwise. Not the plan's
+    own category: a subscription can carry a router plan without any router (a tested router
+    purchase, an admin pick) — offering only router plans there is wrong (owner, 29.11)."""
+    devices = await uow.router_devices.list_for_user(sub.user_id)
+    if any(d.subscription_id == sub.id for d in devices):
+        return PlanCategory.ROUTER
+    return PlanCategory.APP
 
 
 @router.get("/renew/options")
