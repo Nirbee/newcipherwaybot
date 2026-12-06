@@ -271,7 +271,8 @@ async def test_config_includes_split_tunnel_rules_from_happ_subscription(
     res = await http.get("/api/agent/config", headers={"Authorization": f"Bearer {token}"})
     assert res.status_code == 200
     rules = [r for r in res.json()["routing"]["rules"] if "inboundTag" not in r]
-    assert rules[0] == {
+    assert rules[0] == _ROUTED_PROBE_RULE  # the clients'-path probe never leaves direct
+    assert rules[1] == {
         "type": "field",
         "domain": ["domain:gosuslugi.ru"],
         "outboundTag": "direct",
@@ -587,6 +588,7 @@ async def test_hwid_stub_subscription_falls_back_to_panel_servers_quietly(
     assert detail["config_info"]["source"] == "panel"
     assert detail["config_info"]["warning"] is None
     assert detail["config_info"]["split_rules"] == 2
+    assert detail["config_info"]["split_source"] == "safe"
 
 
 def test_clients_path_probe_outranks_the_server_probes() -> None:
@@ -1254,3 +1256,233 @@ async def test_config_fetch_window_lets_the_light_check_through(
     container.redis.set = recording_set  # type: ignore[method-assign]
     await http.get("/api/agent/config", headers={"Authorization": f"Bearer {token}"})
     assert windows[f"agent:cfg:{device_id}"] == 30
+
+
+# --- full split rules from the panel's subscription template (HWID-stub subscriptions) --------
+
+_STUB = [
+    {
+        "remarks": "App not supported",
+        "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        "dns": {"servers": ["https://10.255.255.1/dns-query"]},
+        "routing": {"rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "block"}]},
+    }
+]
+_PANEL_RULES = [
+    {"type": "field", "protocol": ["bittorrent"], "outboundTag": "direct"},
+    {"type": "field", "ip": ["10.0.0.0/8", "5.8.0.0/16"], "outboundTag": "direct"},
+    {
+        "type": "field",
+        # ipify.org: the agent's clients'-path probe asks api.ipify.org for the exit IP
+        "domain": ["domain:okko.tv", "domain:ipify.org", "regexp:\\.ru$"],
+        "outboundTag": "direct",
+    },
+]
+_ROUTED_PROBE_RULE = {"type": "field", "domain": ["full:api.ipify.org"], "balancerTag": "balancer"}
+_PANEL_TEMPLATE = {
+    "dns": {"servers": ["https://common.dot.dns.yandex.net/dns-query", "1.1.1.1"]},
+    "outbounds": [
+        {"tag": "direct", "protocol": "freedom"},
+        {"tag": "block", "protocol": "blackhole"},
+    ],
+    "routing": {
+        "domainStrategy": "IPIfNonMatch",
+        "domainMatcher": "hybrid",
+        # a client-app inbound rule has no counterpart on a router; a whole-network rule, a
+        # block list and a rule into a proxy must not steer a router's every client either
+        "rules": [
+            *_PANEL_RULES,
+            {"type": "field", "inboundTag": ["socks"], "outboundTag": "block"},
+            {"type": "field", "network": "tcp,udp", "outboundTag": "block"},
+            {"type": "field", "domain": ["geosite:category-ads"], "outboundTag": "block"},
+            {"type": "field", "domain": ["domain:example.org"], "outboundTag": "proxy"},
+            {"type": "field", "network": "tcp,udp", "outboundTag": "direct"},
+        ],
+    },
+}
+
+
+async def _panel_split(http: httpx.AsyncClient, body: dict[str, object]) -> None:
+    res = await http.put(
+        "/api/admin/routers/config/panel-split", headers=await _login(http), json=body
+    )
+    assert res.status_code == 200, res.text
+
+
+async def _split_info(http: httpx.AsyncClient, device_id: int) -> dict:
+    detail = (await http.get(f"/api/admin/routers/{device_id}", headers=await _login(http))).json()
+    return detail["config_info"]
+
+
+async def test_stub_router_in_rollout_gets_the_panel_template_rules_without_its_dns(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-de", remark="DE", address="203.0.113.1")]
+    container.remnawave_client.subscription_json = _STUB
+    container.remnawave_client.xray_template = _PANEL_TEMPLATE
+    device_id, token = await _create_device(http, container, telegram_id=70, host_uuids=["host-de"])
+    await _panel_split(http, {"device_ids": [device_id]})
+    got = await http.get("/api/admin/routers/config/panel-split", headers=await _login(http))
+    assert got.json() == {"all": False, "device_ids": [device_id]}
+
+    cfg = (await _fetch(http, container, device_id, token)).json()
+    assert "dns" not in cfg  # neither the stub's nor the template's resolver
+    routing = cfg["routing"]
+    assert routing["domainStrategy"] == "IPIfNonMatch"
+    assert routing["domainMatcher"] == "hybrid"
+    assert routing["balancers"][0]["fallbackTag"] == "direct"
+    rules = routing["rules"]
+    # the self-test ports' own rules come first; no split rule can send a probe elsewhere
+    tests = [i for i, r in enumerate(rules) if "inboundTag" in r]
+    assert tests == list(range(len(tests))) and tests
+    assert all(r["inboundTag"][0].startswith("cwtest-") for r in rules[: len(tests)])
+    # the probe's host first, then only the template's direct rules with a real matcher
+    assert rules[len(tests) :] == [
+        _ROUTED_PROBE_RULE,
+        *_PANEL_RULES,
+        {"type": "field", "network": "tcp,udp", "balancerTag": "balancer"},
+    ]
+    assert all(r.get("outboundTag") != "block" for r in rules)
+    assert not [r for r in rules if r.get("inboundTag") == ["cwtest-routed"]]
+
+    info = await _split_info(http, device_id)
+    assert info["split_source"] == "panel_template" and info["split_rules"] == 3
+
+    # One panel call per cache window for the whole fleet, not one per poll.
+    await _fetch(http, container, device_id, token)
+    assert container.remnawave_client.xray_template_fetches == 1
+
+
+async def test_stub_router_outside_the_rollout_keeps_the_built_in_split(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-de", remark="DE", address="203.0.113.1")]
+    container.remnawave_client.subscription_json = _STUB
+    container.remnawave_client.xray_template = _PANEL_TEMPLATE
+    device_id, token = await _create_device(http, container, telegram_id=71, host_uuids=["host-de"])
+    await _panel_split(http, {"device_ids": [device_id + 100]})
+
+    cfg = (await _fetch(http, container, device_id, token)).json()
+    split = [r for r in cfg["routing"]["rules"] if "inboundTag" not in r]
+    assert split[1]["domain"] == ["domain:ru", "domain:su", "domain:xn--p1ai"]
+    assert "domainStrategy" not in cfg["routing"] and "dns" not in cfg
+    assert (await _split_info(http, device_id))["split_source"] == "safe"
+    assert container.remnawave_client.xray_template_fetches == 0
+
+
+async def test_panel_template_outage_falls_back_to_last_good_copy_or_the_built_in_split(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-de", remark="DE", address="203.0.113.1")]
+    container.remnawave_client.subscription_json = _STUB
+    container.remnawave_client.xray_template = RuntimeError("panel down")
+    device_id, token = await _create_device(http, container, telegram_id=72, host_uuids=["host-de"])
+    await _panel_split(http, {"all": True})
+
+    # Never read yet and the panel is down: the built-in split.
+    await _fetch(http, container, device_id, token)
+    assert (await _split_info(http, device_id))["split_source"] == "safe"
+
+    container.remnawave_client.xray_template = _PANEL_TEMPLATE
+    good = await _fetch(http, container, device_id, token)
+    assert (await _split_info(http, device_id))["split_source"] == "panel_template"
+
+    # Fresh copy expired and the panel is down again: the last good template stays.
+    container.redis.store.pop("agent:paneltpl", None)
+    container.remnawave_client.xray_template = RuntimeError("panel down")
+    again = await _fetch(http, container, device_id, token)
+    assert again.status_code == 200 and again.headers["ETag"] == good.headers["ETag"]
+
+    # A template without rules: the built-in split, not «everything through VPN».
+    container.redis.store.pop("agent:paneltpl", None)
+    container.remnawave_client.xray_template = {"routing": {"rules": []}}
+    await _fetch(http, container, device_id, token)
+    assert (await _split_info(http, device_id))["split_source"] == "safe"
+
+    # Nothing left once the whole-network / block / proxy rules are dropped: the same.
+    container.redis.store.pop("agent:paneltpl", None)
+    container.remnawave_client.xray_template = {
+        "outbounds": [{"tag": "block", "protocol": "blackhole"}],
+        "routing": {
+            "rules": [
+                {"type": "field", "network": "tcp,udp", "outboundTag": "block"},
+                {"type": "field", "domain": ["domain:example.org"], "outboundTag": "proxy"},
+            ]
+        },
+    }
+    cfg = (await _fetch(http, container, device_id, token)).json()
+    assert (await _split_info(http, device_id))["split_source"] == "safe"
+    split = [r for r in cfg["routing"]["rules"] if "inboundTag" not in r]
+    assert split[1]["domain"] == ["domain:ru", "domain:su", "domain:xn--p1ai"]
+    assert _ROUTED_PROBE_RULE not in split  # the built-in split is left exactly as it was
+
+
+async def test_real_subscription_ignores_the_panel_split(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    container.remnawave_client.subscription_json = _HAPP_JSON
+    container.remnawave_client.xray_template = _PANEL_TEMPLATE
+    device_id, token = await _create_device(http, container, telegram_id=73, host_uuids=["host-a"])
+    await _panel_split(http, {"all": True})
+
+    cfg = (await _fetch(http, container, device_id, token)).json()
+    rules = [r for r in cfg["routing"]["rules"] if "inboundTag" not in r]
+    assert rules[0] == _ROUTED_PROBE_RULE
+    assert rules[1] == {"type": "field", "domain": ["domain:gosuslugi.ru"], "outboundTag": "direct"}
+    info = await _split_info(http, device_id)
+    assert info["split_source"] == "subscription" and info["split_rules"] == 2
+    assert container.remnawave_client.xray_template_fetches == 0
+
+
+async def test_panel_split_switch_and_template_edit_reach_the_light_check(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-de", remark="DE", address="203.0.113.1")]
+    container.remnawave_client.subscription_json = _STUB
+    container.remnawave_client.xray_template = _PANEL_TEMPLATE
+    device_id, token = await _create_device(http, container, telegram_id=74, host_uuids=["host-de"])
+    headers = {"Authorization": f"Bearer {token}"}
+
+    async def rev_check(rev: str) -> httpx.Response:
+        container.redis.store.pop(f"agent:rev:{device_id}", None)
+        return await http.get("/api/agent/rev", headers={**headers, "If-None-Match": f'"{rev}"'})
+
+    before = await _fetch(http, container, device_id, token)
+    rev = before.headers["X-Config-Rev"]
+    assert (await rev_check(rev)).status_code == 304
+
+    # Saving the switch: the next per-minute check says «changed», the config differs.
+    await _panel_split(http, {"device_ids": [device_id]})
+    assert (await rev_check(rev)).status_code == 200
+    on = await _fetch(http, container, device_id, token)
+    assert on.headers["ETag"] != before.headers["ETag"]
+    rev_on = on.headers["X-Config-Rev"]
+    assert (await rev_check(rev_on)).status_code == 304
+
+    # The template edited in the panel: picked up when the fresh copy runs out, and then the
+    # light check wakes the router too.
+    container.remnawave_client.xray_template = {
+        **_PANEL_TEMPLATE,
+        "routing": {
+            "rules": [
+                *_PANEL_RULES,
+                {"type": "field", "domain": ["domain:wink.ru"], "outboundTag": "direct"},
+            ]
+        },
+    }
+    container.redis.store.pop("agent:paneltpl", None)
+    edited = await _fetch(http, container, device_id, token)
+    assert edited.headers["ETag"] != on.headers["ETag"]
+    assert (await rev_check(rev_on)).status_code == 200
+
+    # Back to nobody: the very revision the router had before the switch existed.
+    await _panel_split(http, {"device_ids": []})
+    off = await _fetch(http, container, device_id, token)
+    assert off.headers["X-Config-Rev"] == rev
+    assert off.headers["ETag"] == before.headers["ETag"]

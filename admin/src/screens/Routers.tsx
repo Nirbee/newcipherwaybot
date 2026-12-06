@@ -36,7 +36,16 @@ type ConfigInfo = {
   warning: string | null;
   tags?: Record<string, string>;
   split_rules?: number;
+  /** Where the split rules came from: the customer's subscription, the panel's subscription
+   * template (HWID-stub subscriptions in the rollout) or the built-in short list. */
+  split_source?: "subscription" | "panel_template" | "safe";
 } | null;
+
+const SPLIT_SOURCE: Record<string, string> = {
+  subscription: "из подписки",
+  panel_template: "из шаблона панели",
+  safe: "базовые",
+};
 
 type RouterDevice = {
   id: number;
@@ -282,6 +291,9 @@ function VpnCheck({ vpn, info }: { vpn: VpnVerdict; info: ConfigInfo }) {
           <span>Сплит-туннель (российское — напрямую)</span>
           <span className="mono">
             {info.split_rules > 0 ? `${info.split_rules} правил` : "нет — всё через VPN"}
+            {info.split_source && SPLIT_SOURCE[info.split_source]
+              ? ` · ${SPLIT_SOURCE[info.split_source]}`
+              : ""}
           </span>
         </div>
       )}
@@ -573,6 +585,21 @@ export default function Routers() {
     if (rolloutOpen && rollout.data)
       setRolloutDraft(rollout.data.all ? "*" : rollout.data.device_ids.join(", "));
   }, [rolloutOpen, rollout.data]);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [splitWho, setSplitWho] = useState<"none" | "list" | "all">("none");
+  const [splitDraft, setSplitDraft] = useState("");
+  const panelSplit = useQuery({
+    queryKey: ["routers", "panel-split"],
+    queryFn: () =>
+      api.get<{ all: boolean; device_ids: number[] }>("/api/admin/routers/config/panel-split"),
+    enabled: splitOpen,
+  });
+  useEffect(() => {
+    if (!splitOpen || !panelSplit.data) return;
+    const d = panelSplit.data;
+    setSplitWho(d.all ? "all" : d.device_ids.length ? "list" : "none");
+    setSplitDraft(d.device_ids.join(", "));
+  }, [splitOpen, panelSplit.data]);
   const [pulseDraft, setPulseDraft] = useState<PulseTarget[]>([]);
   const [pulseSaving, setPulseSaving] = useState(false);
   const pulseTargets = useQuery({
@@ -817,6 +844,35 @@ export default function Routers() {
     }
   }
 
+  async function savePanelSplit() {
+    const ids =
+      splitWho === "list"
+        ? splitDraft
+            .split(/[\s,;]+/)
+            .filter(Boolean)
+            .map((x) => Number(x))
+        : [];
+    if (ids.some((x) => !Number.isInteger(x) || x <= 0)) {
+      toast("Укажите номера роутеров через запятую");
+      return;
+    }
+    if (splitWho === "list" && ids.length === 0) {
+      toast("Укажите хотя бы один номер роутера");
+      return;
+    }
+    try {
+      await api.put("/api/admin/routers/config/panel-split", {
+        all: splitWho === "all",
+        device_ids: ids,
+      });
+      setSplitOpen(false);
+      void qc.invalidateQueries({ queryKey: ["routers", "panel-split"] });
+      toast("✓ Роутеры с агентом v8 подхватят за минуту, остальные — за 5 минут");
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+
   async function copy(text: string) {
     try {
       await navigator.clipboard.writeText(text);
@@ -842,6 +898,9 @@ export default function Routers() {
           </button>
           <button className="btn secondary" onClick={() => setRolloutOpen(true)}>
             🧪 Агент v8
+          </button>
+          <button className="btn secondary" onClick={() => setSplitOpen(true)}>
+            🧩 Сплит из панели
           </button>
           <button
             className="btn primary"
@@ -1259,6 +1318,60 @@ export default function Routers() {
                 className="btn primary"
                 disabled={!rollout.data}
                 onClick={() => void saveRollout()}
+              >
+                {t.save}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {splitOpen && (
+        <Modal title="Полные правила сплита из шаблона панели" onClose={() => setSplitOpen(false)}>
+          <div className="grid" style={{ gap: 10 }}>
+            <div className="dim" style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+              Когда у подписки включён лимит устройств (HWID), панель отдаёт роутеру заглушку
+              «App not supported», и роутер получает только базовый сплит: напрямую идут локальные
+              сети и домены .ru/.su/.рф, всё остальное — через VPN (Кинопоиск, Okko, Wink уходят
+              за границу и попадают под геоблок). Выбранные роутеры вместо этого берут полные
+              правила из шаблона подписки XRAY_JSON в панели — те же, что получает Happ (DNS из
+              шаблона не берётся). Роутеры с агентом v8 подхватят изменение за минуту, остальные —
+              за 5 минут. Число правил и их источник видны в карточке роутера.
+            </div>
+            {(
+              [
+                ["none", "Никому"],
+                ["list", "Этим роутерам"],
+                ["all", "Всем"],
+              ] as const
+            ).map(([v, title]) => (
+              <label key={v} className="row" style={{ gap: 8, fontSize: 13 }}>
+                <input
+                  type="radio"
+                  name="panel-split"
+                  checked={splitWho === v}
+                  onChange={() => setSplitWho(v)}
+                />
+                <span>{title}</span>
+              </label>
+            ))}
+            {splitWho === "list" && (
+              <input
+                className="input mono"
+                placeholder="номера роутеров, например: 3, 7"
+                value={splitDraft}
+                onChange={(e) => setSplitDraft(e.target.value)}
+              />
+            )}
+            {panelSplit.isLoading && <span className="dim">…</span>}
+            <div className="row" style={{ justifyContent: "flex-end" }}>
+              <button className="btn secondary" onClick={() => setSplitOpen(false)}>
+                {t.cancel}
+              </button>
+              <button
+                className="btn primary"
+                disabled={!panelSplit.data}
+                onClick={() => void savePanelSplit()}
               >
                 {t.save}
               </button>

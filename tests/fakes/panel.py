@@ -41,6 +41,9 @@ class FakeRemnawaveClient:
         # Subscription-page config body (None = the panel has none); an Exception is raised.
         self.subpage_config: Any = None
         self.subpage_config_fetches = 0
+        # templateJson of the panel's XRAY_JSON subscription template; an Exception is raised.
+        self.xray_template: Any = None
+        self.xray_template_fetches = 0
         self.short_uuid_lookups = 0
         self.lookup_error: Exception | None = None
 
@@ -187,6 +190,12 @@ class FakeRemnawaveClient:
         if isinstance(self.subpage_config, Exception):
             raise self.subpage_config
         return self.subpage_config
+
+    async def get_xray_template_json(self) -> dict[str, Any] | None:
+        self.xray_template_fetches += 1
+        if isinstance(self.xray_template, Exception):
+            raise self.xray_template
+        return self.xray_template
 
     # not part of the protocol, but handy in assertions
     def created_count(self) -> int:

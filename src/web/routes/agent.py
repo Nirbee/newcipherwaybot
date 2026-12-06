@@ -21,6 +21,7 @@ import math
 import os
 import re
 import secrets
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -379,13 +380,28 @@ ELIGIBLE_STAMP_KEY = "agent:elig:stamp"
 _ELIGIBLE_STAMP_TTL_SECONDS = 30
 
 
-async def _cached_eligible_stamp(container: AppContainer) -> str:
-    """The allowlist's fingerprint for the per-minute /rev check, cached so that check costs no
-    bot_config query; saving the list in the admin drops the key (see set_eligible_hosts)."""
+async def revision_stamp(container: AppContainer, eligible: Collection[str]) -> str:
+    """The part of every router's revision (config_revision's ``eligible_stamp``) that isn't on
+    the device row: the allowlist and — while any router is on the panel template's split
+    rules — who is and which template, so switching either reaches the per-minute light check.
+    With nobody on it this is the allowlist's fingerprint alone, as before that switch existed."""
+    stamp = eligible_stamp(eligible)
+    everyone, ids = await panel_split_rollout(container)
+    if not everyone and not ids:
+        return stamp
+    who = "*" if everyone else ",".join(str(i) for i in sorted(ids))
+    template = await _redis_get(container, PANEL_TEMPLATE_STAMP_KEY) or "-"
+    return hashlib.sha256(f"{stamp}|{who}|{template}".encode()).hexdigest()[:16]
+
+
+async def _cached_revision_stamp(container: AppContainer) -> str:
+    """revision_stamp() for the per-minute /rev check, cached so that check costs no bot_config
+    query; saving the allowlist or the panel-split list in the admin, or a changed panel
+    template, drops the key (see set_eligible_hosts, set_panel_split, _panel_template_json)."""
     stamp = await _redis_get(container, ELIGIBLE_STAMP_KEY)
     if stamp:
         return stamp
-    stamp = eligible_stamp(await _eligible_hosts(container))
+    stamp = await revision_stamp(container, await _eligible_hosts(container))
     await _redis_set(container, ELIGIBLE_STAMP_KEY, stamp, _ELIGIBLE_STAMP_TTL_SECONDS)
     return stamp
 
@@ -454,7 +470,11 @@ async def agent_rollout(container: AppContainer) -> tuple[bool, set[int]]:
     """(everyone, device ids)."""
     async with container.uow() as uow:
         row = await uow.bot_config.find_one(key=AGENT_ROLLOUT_KEY)
-    value = row.value if row is not None else None
+    return _rollout_list(row.value if row is not None else None)
+
+
+def _rollout_list(value: Any) -> tuple[bool, set[int]]:
+    """A rollout row's value -> (everyone, device ids): "*" (or a list holding it) = all."""
     if value == "*" or (isinstance(value, list) and "*" in value):
         return True, set()
     ids: set[int] = set()
@@ -487,6 +507,103 @@ async def advertised_agent_version(container: AppContainer, device: RouterDevice
         log.warning("agent rollout list unavailable", device_id=device.id)
         return PREVIOUS_AGENT_VERSION
     return _AGENT_VERSION if everyone or device.id in ids else PREVIOUS_AGENT_VERSION
+
+
+# --- full split rules from the panel's subscription template --------------------------------
+# A HWID-stub subscription's own routing isn't trusted (see get_config), and the built-in short
+# split sent Russian streaming (Кинопоиск, Okko, Wink…) out through a foreign server into its
+# geoblock. The panel's XRAY_JSON subscription template carries the full rules Happ gets. Rolled
+# out like the agent: a list of device ids, or "*" for every router; nothing listed = nobody.
+PANEL_SPLIT_KEY = "ROUTER_PANEL_SPLIT"
+_PANEL_TEMPLATE_KEY = "agent:paneltpl"
+# Fingerprint of the template last read from the panel — part of revision_stamp(), so an edit in
+# the panel reaches every router on it by the light check, not only by its 5-minute cycle.
+PANEL_TEMPLATE_STAMP_KEY = "agent:paneltpl:stamp"
+
+
+async def panel_split_rollout(container: AppContainer) -> tuple[bool, set[int]]:
+    """(everyone, device ids) that take the panel template's split rules over the stub's."""
+    async with container.uow() as uow:
+        row = await uow.bot_config.find_one(key=PANEL_SPLIT_KEY)
+    return _rollout_list(row.value if row is not None else None)
+
+
+async def _panel_template_json(container: AppContainer) -> Any:
+    """The panel's XRAY_JSON subscription template, cached like _subscription_payload: one fresh
+    copy for the whole fleet (one panel call per _TEMPLATE_TTL_SECONDS) and the last good one
+    for when the panel can't be read."""
+    stale_key = f"{_PANEL_TEMPLATE_KEY}:last"
+    cached = await _redis_get(container, _PANEL_TEMPLATE_KEY)
+    if cached is not None:
+        return json.loads(cached)
+    try:
+        payload = await container.remnawave_client.get_xray_template_json()
+    except Exception as exc:
+        log.warning("agent: panel subscription template fetch failed", error=str(exc))
+    else:
+        encoded = json.dumps(payload)
+        await _redis_set(container, _PANEL_TEMPLATE_KEY, encoded, _TEMPLATE_TTL_SECONDS)
+        if payload:
+            await _redis_set(container, stale_key, encoded, None)
+        stamp = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+        if stamp != await _redis_get(container, PANEL_TEMPLATE_STAMP_KEY):
+            await _redis_set(container, PANEL_TEMPLATE_STAMP_KEY, stamp, None)
+            try:
+                await container.redis.delete(ELIGIBLE_STAMP_KEY)  # /rev: right away
+            except Exception:
+                log.warning("agent: redis delete failed", key=ELIGIBLE_STAMP_KEY)
+        return payload
+    stale = await _redis_get(container, stale_key)
+    return json.loads(stale) if stale else None
+
+
+async def _stub_split(container: AppContainer, device_id: int) -> tuple[RoutingTemplate, str]:
+    """Split rules (and their source for the card) for a router whose subscription came back as
+    the HWID stub: the panel template's for routers in the rollout, else the built-in ones —
+    also when the template can't be read at all or has no rules."""
+    try:
+        everyone, ids = await panel_split_rollout(container)
+    except Exception:
+        log.warning("agent config: panel split list unavailable", device_id=device_id)
+        everyone, ids = False, set()
+    if everyone or device_id in ids:
+        payload = await _panel_template_json(container)
+        panel = routing_template_from_subscription(payload) if payload else None
+        rules = tuple(r for r in (panel.rules if panel else ()) if _direct_split_rule(r))
+        if panel is not None and rules:
+            # Never the template's DNS — a foreign resolver handed to a router once left every
+            # device on its network without internet. The balancer always falls back to direct
+            # with no server alive, as on the built-in split.
+            return (
+                replace(panel, rules=rules, dns=None, fallback_tag="direct"),
+                "panel_template",
+            )
+    return safe_split_template(), "safe"
+
+
+_SPLIT_MATCHERS = ("domain", "ip", "protocol")
+
+
+def _direct_split_rule(rule: dict[str, Any]) -> bool:
+    """Only what the panel template sends direct by an actual matcher: a whole-network rule,
+    a block list or a rule into a proxy has no business steering a router's every client."""
+    return rule.get("outboundTag") == "direct" and any(rule.get(k) for k in _SPLIT_MATCHERS)
+
+
+# The agent's clients'-path probe (cwtest-routed, agent.sh) asks this address-echo service which
+# IP the clients exit from. Full split templates send domain:ipify.org direct, which would make
+# the probe report «VPN doesn't work for the devices» on a healthy router — so the probe's host
+# always goes through the balancer, ahead of the template's own rules.
+_ROUTED_PROBE_RULE: dict[str, Any] = {
+    "type": "field",
+    "domain": ["full:api.ipify.org"],
+    "balancerTag": "balancer",
+}
+
+
+def probe_through_vpn(template: RoutingTemplate) -> RoutingTemplate:
+    """``template`` with the clients'-path probe's host pinned to the balancer, first."""
+    return replace(template, rules=(_ROUTED_PROBE_RULE, *template.rules))
 
 
 async def pulse_targets(container: AppContainer) -> list[dict[str, str]]:
@@ -621,6 +738,7 @@ async def get_config(
     hosts: list[Any] = []
     all_hosts: list[Any] = []
     template: RoutingTemplate | None = None
+    split_source = "subscription"
     payload: Any = None
     user_squads: tuple[str, ...] = ()
     if panel_ref is not None:
@@ -640,10 +758,17 @@ async def get_config(
         )
         if payload and is_stub_subscription(payload):
             # A stub's routing/DNS aren't the customer's template — field: a router took them,
-            # its own probes passed, and its clients couldn't open any page.
-            template = safe_split_template()
+            # its own probes passed, and its clients couldn't open any page. Routers in the
+            # panel-split rollout take the full rules from the panel's own template instead.
+            template, split_source = await _stub_split(container, device.id)
         else:
             template = routing_template_from_subscription(payload) if payload else None
+    # What the card counts: the template's own rules, not the probe rule added below.
+    split_rules = len(template.rules) if template else 0
+    if template is not None and split_source != "safe":
+        # Not on the built-in split: its few rules can't catch the probe's host, and routers
+        # outside the rollout keep the very config (and ETag) they had.
+        template = probe_through_vpn(template)
 
     # Servers come from the customer's own subscription (the exact outbounds their Happ uses,
     # and only servers their squads grant). Rebuilding from panel host data is the fallback for
@@ -711,7 +836,8 @@ async def get_config(
             "warning": squad_warning,
         }
         proxy_hosts = {proxy_tag(h.uuid): h.uuid for h in hosts}
-    info["split_rules"] = len(template.rules) if template else 0
+    info["split_rules"] = split_rules
+    info["split_source"] = split_source
 
     # AUTO routers: a light probe through every location, so the heartbeat can move the router
     # to what works best from its ISP (autotune()) and the cabinet can show a ping per location.
@@ -741,7 +867,7 @@ async def get_config(
         direct_mode=device_is_direct(device, now),
     )
     etag = config_etag(config)
-    rev = device_revision(device, eligible_stamp(eligible), now)
+    rev = device_revision(device, await revision_stamp(container, eligible), now)
     advertised = await advertised_agent_version(container, device)
     # v7 agents re-read /pulse when this changes, so switching the pulse on in the card takes
     # effect on the next poll instead of within the hour. Never allowed to cost the config.
@@ -789,13 +915,13 @@ async def config_revision_check(
     container: AppContainer = Depends(get_container),
 ) -> Response:
     """Agent v8's once-a-minute question: has anything this router must react to changed? Reads
-    the device row (already loaded for auth) and a cached allowlist fingerprint — no panel call
+    the device row (already loaded for auth) and a cached revision_stamp() — no panel call
     and no DB write — so polling this every minute stays cheap. 304 = nothing to do; 200 = the
     agent fetches /config as usual. Older agents never call it and pick changes up from /config
     on their 5-minute cycle."""
     if not await _rate_limit_ok(container, f"agent:rev:{device.id}"):
         raise HTTPException(429, "too many requests")
-    rev = device_revision(device, await _cached_eligible_stamp(container))
+    rev = device_revision(device, await _cached_revision_stamp(container))
     if if_none_match and if_none_match.strip('"') == rev:
         return Response(status_code=304, headers={"X-Config-Rev": rev})
     return PlainTextResponse(rev, headers={"X-Config-Rev": rev})

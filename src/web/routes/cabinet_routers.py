@@ -23,7 +23,6 @@ from pydantic import BaseModel, Field
 
 from src.application.dto.panel import PanelHost
 from src.application.services.router_config import (
-    eligible_stamp,
     location_hosts,
     location_id,
     proxy_tag,
@@ -41,6 +40,7 @@ from src.web.routes.agent import (
     device_is_online,
     device_revision,
     location_pings,
+    revision_stamp,
     subscription_live,
 )
 from src.web.routes.cabinet import cabinet_user
@@ -234,7 +234,8 @@ async def _router_item(
         "direct_forever": direct_on and device.direct_forever,
         "location": location,
         "locations": locations,
-        "applied": device.config_rev == device_revision(device, eligible_stamp(eligible), now),
+        "applied": device.config_rev
+        == device_revision(device, await revision_stamp(container, eligible), now),
     }
 
 

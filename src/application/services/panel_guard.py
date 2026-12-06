@@ -240,6 +240,9 @@ class GuardedPanelClient:
     async def get_subscription_page_config(self) -> dict[str, Any] | None:
         return await self._inner.get_subscription_page_config()
 
+    async def get_xray_template_json(self) -> dict[str, Any] | None:
+        return await self._inner.get_xray_template_json()
+
     # --- writes (refused for service accounts) ----------------------------------------------
 
     async def create_user(self, spec: ProvisionSpec) -> PanelUser:

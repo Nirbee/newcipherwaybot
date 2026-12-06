@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime as dt
+import json
 import random
 import uuid
 from typing import Any
@@ -66,6 +67,8 @@ _PATHS = {
     "hosts": "/api/hosts",
     "subpage_configs": "/api/subscription-page-configs",
     "subpage_config": "/api/subscription-page-configs/{uuid}",
+    "sub_templates": "/api/subscription-templates",
+    "sub_template": "/api/subscription-templates/{uuid}",
 }
 
 # The panel's built-in subscription-page config («Default», not deletable): what the page
@@ -89,6 +92,13 @@ def _unwrap(data: Any) -> Any:
     if isinstance(data, dict) and "response" in data:
         return data["response"]
     return data
+
+
+def _view_position(item: dict[str, Any]) -> int:
+    try:
+        return int(item.get("viewPosition") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _as_ref(ref: PanelRef) -> PanelUserRef:
@@ -926,16 +936,9 @@ class RemnawaveHttpClient:
             found = [c for c in items if isinstance(c, dict) and c.get("uuid")]
             if not found:
                 return None
-
-            def _position(c: dict[str, Any]) -> int:
-                try:
-                    return int(c.get("viewPosition") or 0)
-                except (TypeError, ValueError):
-                    return 0
-
             chosen = next(
                 (c for c in found if str(c["uuid"]) == _DEFAULT_SUBPAGE_CONFIG_UUID),
-                min(found, key=_position),
+                min(found, key=_view_position),
             )
             if isinstance(chosen.get("config"), dict):
                 return dict(chosen["config"])
@@ -943,6 +946,32 @@ class RemnawaveHttpClient:
         data = await self._request("GET", _PATHS["subpage_config"].format(uuid=target))
         config = data.get("config") if isinstance(data, dict) else None
         return config if isinstance(config, dict) else None
+
+    async def get_xray_template_json(self) -> dict[str, Any] | None:
+        """``templateJson`` of the panel's XRAY_JSON subscription template — the routing (split
+        rules) Happ's Xray-JSON subscription is built from — or None when the panel has none.
+        Several such templates: the first by ``viewPosition``. The list route carries
+        ``templateJson: null``, so the body comes from the by-uuid route."""
+        data = await self._request("GET", _PATHS["sub_templates"])
+        items = data.get("templates") if isinstance(data, dict) else data
+        found = [
+            t
+            for t in (items if isinstance(items, list) else [])
+            if isinstance(t, dict)
+            and t.get("uuid")
+            and str(t.get("templateType") or "").upper() == "XRAY_JSON"
+        ]
+        if not found:
+            return None
+        chosen = min(found, key=_view_position)
+        data = await self._request("GET", _PATHS["sub_template"].format(uuid=chosen["uuid"]))
+        body = data.get("templateJson") if isinstance(data, dict) else None
+        if isinstance(body, str):  # tolerate a panel that ships it as a JSON string
+            try:
+                body = json.loads(body)
+            except ValueError:
+                return None
+        return body if isinstance(body, dict) else None
 
     async def get_hosts(self) -> list[PanelHost]:
         """Router-control-plane use only. Requires a Remnawave >=3.0 panel: the Reality/

@@ -43,6 +43,7 @@ from src.web.routes.admin.deps import AdminIdentity, require_admin
 from src.web.routes.agent import (
     AGENT_ROLLOUT_KEY,
     ELIGIBLE_STAMP_KEY,
+    PANEL_SPLIT_KEY,
     PULSE_DEVICES_KEY,
     ROUTER_XRAY_VERSION,
     agent_events,
@@ -54,6 +55,7 @@ from src.web.routes.agent import (
     device_is_online,
     drop_install_code,
     issue_install_code,
+    panel_split_rollout,
     pulse_device_ids,
     pulse_runs,
     pulse_targets,
@@ -243,6 +245,34 @@ async def set_agent_rollout(
         await uow.bot_config.upsert(AGENT_ROLLOUT_KEY, value)
         await audit(uow, identity, "routers.agent_rollout", None, value=value)
         await uow.commit()
+    return OkOut()
+
+
+# --- full split rules from the panel template (HWID-stub subscriptions) ----------------------
+
+
+@router.get("/config/panel-split")
+async def get_panel_split(container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    everyone, ids = await panel_split_rollout(container)
+    return {"all": everyone, "device_ids": sorted(ids)}
+
+
+@router.put("/config/panel-split")
+async def set_panel_split(
+    body: AgentRolloutIn,
+    identity: AdminIdentity = Depends(require_admin),
+    container: AppContainer = Depends(get_container),
+) -> OkOut:
+    """Which routers (on a HWID-stub subscription) take the panel template's full split rules:
+    «*» = all, else these ids; empty = nobody — the built-in short split, as before."""
+    value: Any = "*" if body.all else sorted({i for i in body.device_ids if i > 0})
+    async with container.uow() as uow:
+        await uow.bot_config.upsert(PANEL_SPLIT_KEY, value)
+        await audit(uow, identity, "routers.panel_split", None, value=value)
+        await uow.commit()
+    # Part of every router's revision: the per-minute check sees it now, not after its cache.
+    with contextlib.suppress(Exception):
+        await container.redis.delete(ELIGIBLE_STAMP_KEY)
     return OkOut()
 
 
