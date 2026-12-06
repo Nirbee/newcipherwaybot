@@ -601,9 +601,42 @@ _ROUTED_PROBE_RULE: dict[str, Any] = {
 }
 
 
+# Smart-TV platforms check the viewer's country by IP before an app may start. Field (LG webOS,
+# 06.12): with these hosts leaving through a foreign server, every app — Okko, Кион, even YouTube
+# — answered «Это приложение или сервис пока не доступны в Вашей стране». Only the platforms'
+# own services go direct; the apps' traffic still follows the split (YouTube via VPN).
+_TV_PLATFORM_RULE: dict[str, Any] = {
+    "type": "field",
+    "domain": [
+        # LG webOS
+        "domain:lgtvsdp.com",
+        "domain:lgappstv.com",
+        "domain:lgtvcommon.com",
+        "domain:lgsmartad.com",
+        "domain:lge.com",
+        "domain:lgthinq.com",
+        # Samsung Tizen (Smart Hub)
+        "domain:samsungcloudsolution.com",
+        "domain:samsungcloudsolution.net",
+        "domain:samsungcloud.tv",
+        "domain:samsungcloudcdn.com",
+        "domain:samsungosp.com",
+        "domain:samsungqbe.com",
+        "domain:samsungotn.net",
+        "domain:samsungrm.net",
+        "domain:samsungacr.com",
+        "domain:samsungads.com",
+        "domain:samsungapps.com",
+        "domain:samsungelectronics.com",
+    ],
+    "outboundTag": "direct",
+}
+
+
 def probe_through_vpn(template: RoutingTemplate) -> RoutingTemplate:
-    """``template`` with the clients'-path probe's host pinned to the balancer, first."""
-    return replace(template, rules=(_ROUTED_PROBE_RULE, *template.rules))
+    """``template`` with the clients'-path probe's host pinned to the balancer, first, then the
+    smart-TV platforms' region checks sent direct."""
+    return replace(template, rules=(_ROUTED_PROBE_RULE, _TV_PLATFORM_RULE, *template.rules))
 
 
 async def pulse_targets(container: AppContainer) -> list[dict[str, str]]:

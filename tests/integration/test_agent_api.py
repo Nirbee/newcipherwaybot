@@ -272,7 +272,9 @@ async def test_config_includes_split_tunnel_rules_from_happ_subscription(
     assert res.status_code == 200
     rules = [r for r in res.json()["routing"]["rules"] if "inboundTag" not in r]
     assert rules[0] == _ROUTED_PROBE_RULE  # the clients'-path probe never leaves direct
-    assert rules[1] == {
+    # smart-TV platforms' country checks (LG/Samsung) leave direct
+    assert _is_tv_platform_rule(rules[1])
+    assert rules[2] == {
         "type": "field",
         "domain": ["domain:gosuslugi.ru"],
         "outboundTag": "direct",
@@ -1279,6 +1281,12 @@ _PANEL_RULES = [
     },
 ]
 _ROUTED_PROBE_RULE = {"type": "field", "domain": ["full:api.ipify.org"], "balancerTag": "balancer"}
+
+
+def _is_tv_platform_rule(rule: dict) -> bool:
+    return rule.get("outboundTag") == "direct" and "domain:lgtvsdp.com" in rule.get("domain", [])
+
+
 _PANEL_TEMPLATE = {
     "dns": {"servers": ["https://common.dot.dns.yandex.net/dns-query", "1.1.1.1"]},
     "outbounds": [
@@ -1337,9 +1345,11 @@ async def test_stub_router_in_rollout_gets_the_panel_template_rules_without_its_
     tests = [i for i, r in enumerate(rules) if "inboundTag" in r]
     assert tests == list(range(len(tests))) and tests
     assert all(r["inboundTag"][0].startswith("cwtest-") for r in rules[: len(tests)])
-    # the probe's host first, then only the template's direct rules with a real matcher
+    assert _is_tv_platform_rule(rules[len(tests) + 1])
+    # the probe's host first, then the TV platforms, then only the template's direct rules with a real matcher
     assert rules[len(tests) :] == [
         _ROUTED_PROBE_RULE,
+        rules[len(tests) + 1],
         *_PANEL_RULES,
         {"type": "field", "network": "tcp,udp", "balancerTag": "balancer"},
     ]
@@ -1433,7 +1443,8 @@ async def test_real_subscription_ignores_the_panel_split(
     cfg = (await _fetch(http, container, device_id, token)).json()
     rules = [r for r in cfg["routing"]["rules"] if "inboundTag" not in r]
     assert rules[0] == _ROUTED_PROBE_RULE
-    assert rules[1] == {"type": "field", "domain": ["domain:gosuslugi.ru"], "outboundTag": "direct"}
+    assert _is_tv_platform_rule(rules[1])
+    assert rules[2] == {"type": "field", "domain": ["domain:gosuslugi.ru"], "outboundTag": "direct"}
     info = await _split_info(http, device_id)
     assert info["split_source"] == "subscription" and info["split_rules"] == 2
     assert container.remnawave_client.xray_template_fetches == 0
