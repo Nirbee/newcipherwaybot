@@ -625,6 +625,8 @@ const ru = {
   // maintenance
   update: "Обновление",
   updateBot: "Обновить бота",
+  buildNo: "сборка",
+  builtAt: "обновлено",
   quickBackup: "Быстрый бэкап",
   restartPanel: "Перезапуск веб-кабинета",
   restartBot: "Перезапуск бота",

@@ -1741,9 +1741,7 @@ async def test_create_user_by_telegram_id(
 async def test_create_user_by_email(client: tuple[httpx.AsyncClient, ApiTestContainer]) -> None:
     http, _ = client
     auth = await _login(http)
-    res = await http.post(
-        "/api/admin/users", headers=auth, json={"email": "Client@Example.com"}
-    )
+    res = await http.post("/api/admin/users", headers=auth, json={"email": "Client@Example.com"})
     assert res.status_code == 200, res.text
 
 
@@ -1773,13 +1771,9 @@ async def test_create_user_rejects_duplicate_email(
 ) -> None:
     http, _ = client
     auth = await _login(http)
-    first = await http.post(
-        "/api/admin/users", headers=auth, json={"email": "dup@example.com"}
-    )
+    first = await http.post("/api/admin/users", headers=auth, json={"email": "dup@example.com"})
     assert first.status_code == 200
-    second = await http.post(
-        "/api/admin/users", headers=auth, json={"email": "DUP@example.com"}
-    )
+    second = await http.post("/api/admin/users", headers=auth, json={"email": "DUP@example.com"})
     assert second.status_code == 409
 
 
@@ -2294,7 +2288,11 @@ async def test_owner_creates_scoped_admin_confined_to_its_screens(
     res = await http.post(
         "/api/admin/admins",
         headers=owner_auth,
-        json={"username": "router_tech", "password": "RouterTech123!", "allowed_screens": ["routers"]},
+        json={
+            "username": "router_tech",
+            "password": "RouterTech123!",
+            "allowed_screens": ["routers"],
+        },
     )
     assert res.status_code == 200, res.text
     assert res.json()["allowed_screens"] == ["routers"]
@@ -2328,7 +2326,8 @@ async def test_unscopable_screen_names_are_dropped_silently(
         "/api/admin/admins",
         headers=auth,
         json={
-            "username": "half_bogus", "password": "HalfBogus123!",
+            "username": "half_bogus",
+            "password": "HalfBogus123!",
             "allowed_screens": ["routers", "tariffs", "not-a-real-screen"],
         },
     )
@@ -2344,12 +2343,17 @@ async def test_patch_and_revoke_admin(
     created = await http.post(
         "/api/admin/admins",
         headers=auth,
-        json={"username": "temp_admin", "password": "TempAdmin123!", "allowed_screens": ["routers"]},
+        json={
+            "username": "temp_admin",
+            "password": "TempAdmin123!",
+            "allowed_screens": ["routers"],
+        },
     )
     admin_id = created.json()["id"]
 
     res = await http.patch(
-        f"/api/admin/admins/{admin_id}", headers=auth,
+        f"/api/admin/admins/{admin_id}",
+        headers=auth,
         json={"allowed_screens": ["routers", "servers"]},
     )
     assert res.status_code == 200
@@ -2377,12 +2381,18 @@ async def test_patch_admin_can_change_password(
     created = await http.post(
         "/api/admin/admins",
         headers=auth,
-        json={"username": "pw_admin", "password": "OldPassword123!", "allowed_screens": ["routers"]},
+        json={
+            "username": "pw_admin",
+            "password": "OldPassword123!",
+            "allowed_screens": ["routers"],
+        },
     )
     admin_id = created.json()["id"]
 
     res = await http.patch(
-        f"/api/admin/admins/{admin_id}", headers=auth, json={"password": "NewPassword456!"},
+        f"/api/admin/admins/{admin_id}",
+        headers=auth,
+        json={"password": "NewPassword456!"},
     )
     assert res.status_code == 200
 
@@ -2419,3 +2429,17 @@ async def test_owner_account_cannot_be_edited_via_admins_endpoints(
     assert res.status_code == 400
     res = await http.post(f"/api/admin/admins/{owner_id}/revoke", headers=auth)
     assert res.status_code == 400
+
+
+async def test_version_tells_when_the_image_was_built(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from src.web import app as web_app
+
+    http, _ = client
+    monkeypatch.setattr(web_app, "_BUILD_DATE", tmp_path / "BUILD_DATE")
+    assert (await http.get("/api/version")).json()["built_at"] is None
+    (tmp_path / "BUILD_DATE").write_text("2026-12-23T07:05:00Z\n")
+    assert (await http.get("/api/version")).json()["built_at"] == "2026-12-23T07:05:00Z"

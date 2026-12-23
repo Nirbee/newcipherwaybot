@@ -111,7 +111,8 @@ export default function Maintenance() {
   });
   const version = useQuery({
     queryKey: ["app-version"],
-    queryFn: () => api.get<{ version: string }>("/api/version"),
+    queryFn: () =>
+      api.get<{ version: string; build: string; built_at?: string | null }>("/api/version"),
   });
 
   async function action(name: string, label: string) {
@@ -302,6 +303,23 @@ export default function Maintenance() {
           <div className="caps">{t.update}</div>
           <div className="mono" style={{ margin: "8px 0" }}>
             v{version.data?.version ?? "…"}
+            {version.data && (
+              <div className="dim" style={{ fontSize: 12, marginTop: 4 }}>
+                {version.data.build && `${t.buildNo} ${version.data.build.slice(0, 7)}`}
+                {version.data.built_at && (
+                  <div>
+                    {t.builtAt}{" "}
+                    {new Date(version.data.built_at).toLocaleString("ru-RU", {
+                      day: "2-digit",
+                      month: "2-digit",
+                      year: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
           <button className="btn secondary sm" onClick={() => void action("update", t.updateBot)}>
             {t.updateBot}

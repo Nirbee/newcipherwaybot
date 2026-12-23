@@ -31,7 +31,8 @@ function VersionBadge() {
     staleTime: 30_000,
   });
   const loaded = useRef<string | null>(null);
-  const current = v.data?.version ?? null;
+  // the build changes with every update, the version number only when it is raised
+  const current = v.data ? `${v.data.version} · ${v.data.build}` : null;
   if (current && loaded.current === null) loaded.current = current;
   const stale = current !== null && loaded.current !== null && current !== loaded.current;
   return (
@@ -69,7 +70,8 @@ function VersionBadge() {
         className="mono"
         style={{ color: "var(--dim)", background: "var(--panel)", padding: "3px 8px", borderRadius: 6, opacity: 0.85 }}
       >
-        v{current ?? "…"}
+        v{v.data?.version ?? "…"}
+        {v.data?.build && ` · ${v.data.build.slice(0, 7)}`}
       </span>
     </div>
   );

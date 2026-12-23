@@ -46,6 +46,8 @@ from src.web.routes.admin.reminders import bootstrap_reminders
 
 # Built admin SPA (admin/dist) — mounted when present (dev runs vite instead).
 _ADMIN_DIST = Path(__file__).resolve().parents[2] / "admin" / "dist"
+# Written by the Dockerfile; absent when run from a checkout.
+_BUILD_DATE = Path(__file__).resolve().parents[2] / "BUILD_DATE"
 # End-user mini-app (static, no build step).
 _MINIAPP_DIR = Path(__file__).resolve().parents[2] / "miniapp" / "app"
 # Standalone browser cabinet (email/OAuth/guest purchase) — served at /web.
@@ -167,6 +169,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await container.aclose()
 
 
+def _built_at() -> str | None:
+    """When the running image was built (ISO, UTC), None outside the image."""
+    try:
+        return _BUILD_DATE.read_text(encoding="ascii").strip() or None
+    except OSError:
+        return None
+
+
 def create_app() -> FastAPI:
     settings = get_settings()
     app = FastAPI(title="VPN-shop base", lifespan=lifespan)
@@ -261,7 +271,13 @@ def create_app() -> FastAPI:
         """Public build id — the SPA shows it and polls it to detect a fresh deploy."""
         from src.core.constants import APP_VERSION
 
-        return JSONResponse({"version": APP_VERSION, "build": get_settings().app.build_sha or ""})
+        return JSONResponse(
+            {
+                "version": APP_VERSION,
+                "build": get_settings().app.build_sha or "",
+                "built_at": _built_at(),
+            }
+        )
 
     if _ADMIN_DIST.is_dir():
         app.mount("/admin", NoCacheHTMLStatic(directory=_ADMIN_DIST, html=True), name="admin-spa")

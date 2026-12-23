@@ -49,7 +49,9 @@ COPY --from=spa /spa/dist /app/admin/dist
 # Create the persistent dirs in the image so their app:app ownership is inherited by the named
 # volumes mounted over them (a fresh volume copies the image dir's owner; a dir that doesn't
 # exist here would be created root-owned, and the non-root app user couldn't write uploads).
+# BUILD_DATE: shown next to the version in the admin («обновлено …»).
 RUN mkdir -p /app/uploads /app/backups /app/update-signals /app/geoip /app/downloads/win \
+    && date -u +%Y-%m-%dT%H:%M:%SZ > /app/BUILD_DATE \
     && chmod +x docker/entrypoint.sh && chown -R app:app /app
 USER app
 ENTRYPOINT ["docker/entrypoint.sh"]
