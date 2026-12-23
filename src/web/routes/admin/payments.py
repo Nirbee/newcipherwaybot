@@ -468,6 +468,7 @@ async def refund_payment(
             txn.type is TransactionType.SUBSCRIPTION_PAYMENT
             and txn.gateway_type is None
             and txn.currency is not Currency.XTR  # not Stars — those aren't wallet money
+            and not txn.external_id  # Stars are booked in roubles; only they have a charge id
             and user is not None
             and txn.amount_minor > 0
         ):
@@ -476,6 +477,10 @@ async def refund_payment(
             # actually refunded anywhere.
             await uow.users.increment_balance(user, txn.amount_minor)
             refunded_via = "balance"
+        if txn.gateway_type is None and txn.external_id:
+            warnings.append(
+                f"оплачено звёздами — верните их вручную, номер списания: {txn.external_id}"
+            )
         # the promo calendar's gift to the balance goes back together with the purchase
         gift_minor = sum(
             o.value

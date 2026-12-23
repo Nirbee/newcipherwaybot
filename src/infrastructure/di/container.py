@@ -21,6 +21,7 @@ from src.application.services.panel_guard import (
     parse_patterns,
     ref_keys,
 )
+from src.application.services.panel_ledger import PanelExpiryLedger
 from src.application.services.panel_sync import PanelSyncService
 from src.application.services.payment import PaymentService
 from src.application.services.pricing import PricingService
@@ -97,7 +98,7 @@ class AppContainer:
         self.remnawave = RemnawaveService(self.remnawave_client)
         self.pricing = PricingService()
         self.bot_config = BotConfigService(self.secret_box)
-        self.subscriptions = SubscriptionService(self.remnawave)
+        self.subscriptions = SubscriptionService(self.remnawave, PanelExpiryLedger(self.redis))
         self.purchase = PurchaseService(
             self.pricing, self.subscriptions, self.event_bus, config=self.bot_config
         )

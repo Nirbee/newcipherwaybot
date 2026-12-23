@@ -60,7 +60,7 @@ class PricingService:
         if holiday_pct > 0 and holiday_pct >= discount_pct:
             # The holiday replaces the customer's own discounts and the sale, so neither the
             # one-shot discount nor the sale's quota is spent on this purchase.
-            discount_pct, sale_pct = holiday_pct, 0
+            discount_pct, sale_pct, purchase = holiday_pct, 0, 0
         else:
             offers = [o for o in offers if o.reward_type is not HolidayRewardType.DISCOUNT]
         final = base_total.apply_discount(discount_pct)
@@ -81,6 +81,7 @@ class PricingService:
             final=final,
             components=components,
             sale_campaign_id=sale_id if sale_pct > 0 else None,
+            one_shot_pct=purchase,
             # nothing was paid -> nothing to give a present for
             holidays=() if final.is_zero else tuple(offers),
         )
@@ -138,6 +139,7 @@ class PricingService:
             discount_pct=discount_pct,
             final=base.apply_discount(discount_pct),
             components={"pack": pack.price_minor},
+            one_shot_pct=purchase,
         )
 
     async def change_bonus_days(self, uow: UnitOfWork, req: PurchaseRequest) -> int:

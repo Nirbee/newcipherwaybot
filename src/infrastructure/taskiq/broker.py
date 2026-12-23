@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from sqlalchemy.exc import DBAPIError, OperationalError
 from taskiq import (
     SimpleRetryMiddleware,
     TaskiqEvents,
@@ -24,6 +25,10 @@ from src.core.config import get_settings
 from src.core.logging import configure_logging
 from src.infrastructure.di import AppContainer
 
+# serialization_failure, deadlock_detected, lock_not_available; the server is going down /
+# starting up / out of connections
+_RETRY_SQLSTATES = frozenset({"40001", "40P01", "55P03", "57P01", "57P02", "57P03", "53300"})
+
 
 def is_transient_infra(exc: BaseException) -> bool:
     """A transient infra blip (DB / Redis / panel timeout or connection wobble). Periodic tasks
@@ -33,6 +38,14 @@ def is_transient_infra(exc: BaseException) -> bool:
     sleeping on — a domain error won't heal by waiting."""
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):  # incl. asyncio.TimeoutError
         return True
+    if isinstance(exc, DBAPIError):
+        # A deadlock / serialization failure rolled everything back: the same work succeeds on
+        # the next try. asyncpg puts the code on the wrapped error.
+        return (
+            isinstance(exc, OperationalError)
+            or exc.connection_invalidated
+            or getattr(exc.orig, "sqlstate", None) in _RETRY_SQLSTATES
+        )
     qualname = f"{type(exc).__module__}.{type(exc).__qualname__}"
     return any(
         s in qualname
@@ -44,7 +57,6 @@ def is_transient_infra(exc: BaseException) -> bool:
             "httpx.ReadTimeout",
             "httpx.ConnectTimeout",
             "asyncpg.exceptions.ConnectionDoesNotExistError",
-            "sqlalchemy.exc.OperationalError",
             # The panel client wraps httpx timeouts/5xx into this before they reach us.
             "src.core.exceptions.RemnawaveTransientError",
         )

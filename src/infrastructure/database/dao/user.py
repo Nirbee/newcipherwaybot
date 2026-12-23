@@ -75,8 +75,15 @@ class UserDAO(BaseDAO[User]):
         return ok
 
     async def lock_for_update(self, user_id: int) -> User | None:
-        """Row-lock a user (no-op on SQLite, real on Postgres) — serializes trial grants."""
-        stmt = select(User).where(User.id == user_id).with_for_update()
+        """Row-lock a user (no-op on SQLite, real on Postgres) — serializes trial grants.
+
+        The row is re-read: whoever held the lock may have changed it since we loaded it."""
+        stmt = (
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
         return (await self.session.scalars(stmt)).first()
 
     async def increment_balance(self, user: User, delta_minor: int) -> None:

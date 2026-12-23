@@ -11,6 +11,8 @@ import datetime as dt
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import select
+
 from src.application.common.events import EventBus
 from src.application.dto.pricing import PriceQuote, PurchaseRequest
 from src.application.events import SubscriptionPurchased
@@ -35,6 +37,12 @@ if TYPE_CHECKING:
     from src.application.services.bot_config import BotConfigService
     from src.infrastructure.database.models.user import User
     from src.infrastructure.database.uow import UnitOfWork
+
+# Shown with the «баланс пополнен» message of such a payment.
+DISCOUNT_SPENT_NOTE = (
+    "ℹ️ Разовая скидка из этого счёта уже использована в другой покупке, поэтому вся сумма "
+    "зачислена на баланс. Ей можно оплатить подписку."
+)
 
 # The hidden service plan constructor purchases hang off (snapshot + subscriptions.plan_id FK).
 # Inactive so it never shows up in the buyable catalogue; created lazily like the trial plan.
@@ -61,6 +69,12 @@ class PurchaseService:
         if plan is None:
             raise PurchaseError(f"plan {req.plan_id} not found")
         quote = await self._pricing.quote(uow, req)
+        if quote.is_free:
+            # No payment will check the discount later, and the quote was made without the lock:
+            # the same 100 % offer in parallel requests gave a free period for each of them.
+            user = await uow.users.lock_for_update(req.user_id)
+            if user is None or user.purchase_discount_pct < quote.one_shot_pct:
+                raise PurchaseError("скидка уже использована — откройте покупку заново")
 
         snapshot = _plan_snapshot(plan)
         if req.traffic_limit_bytes is not None:
@@ -294,19 +308,66 @@ class PurchaseService:
         )
         return subscription
 
+    async def credit_if_discount_spent(self, uow: UnitOfWork, txn: Transaction) -> bool:
+        """A paid invoice priced with a one-shot discount that another purchase has spent since:
+        turn it into a wallet top-up (the caller credits the money). Otherwise one 50 % offer
+        frozen in several open invoices would sell a period at half price for each of them;
+        refusing the payment instead would lose money the customer has already sent."""
+        pricing = txn.pricing or {}
+        if not pricing.get("one_shot_pct") or txn.currency is not Currency.RUB:
+            return False
+        if self._config is not None and not await self._config.value(uow, "BALANCE_ENABLED"):
+            return False  # the customer could not spend a balance: deliver what was paid for
+        # The lock: two invoices settling at once must see each other.
+        user = await uow.users.lock_for_update(txn.user_id)
+        if user is None or not await self.discount_spent(uow, user, txn):
+            return False
+        txn.type = TransactionType.DEPOSIT
+        txn.pricing = {
+            **{k: v for k, v in pricing.items() if k != "pinned_subscription_id"},
+            "subscription_id": None,  # a refund must not switch off a subscription it didn't buy
+            "discount_spent": True,
+            "ordered": txn.purchase_type.value if txn.purchase_type else None,
+        }
+        txn.purchase_type = None
+        return True
+
+    @staticmethod
+    async def discount_spent(uow: UnitOfWork, user: User, txn: Transaction) -> bool:
+        """Was the one-shot discount in ``txn``'s price already used by another purchase?"""
+        if not (txn.pricing or {}).get("one_shot_pct"):
+            return False
+        if user.purchase_discount_pct <= 0:
+            return True
+        # The customer has a discount again (a new offer): the old one was still spent if a
+        # purchase that used it completed after this invoice was made.
+        used = await uow.session.scalars(
+            select(Transaction.pricing).where(
+                Transaction.user_id == txn.user_id,
+                Transaction.id != txn.id,
+                Transaction.type == TransactionType.SUBSCRIPTION_PAYMENT,
+                Transaction.status.in_((TransactionStatus.COMPLETED, TransactionStatus.REFUNDED)),
+                Transaction.completed_at >= txn.created_at,
+            )
+        )
+        return any((pricing or {}).get("one_shot_pct") for pricing in used)
+
     async def settle_promos(
         self, uow: UnitOfWork, user: User, txn: Transaction, purchase_type: PurchaseType
     ) -> int:
         """Hand out the promo-calendar gifts frozen on this completed purchase and spend the
-        customer's one-shot discount (kept when the holiday discount was applied instead of it).
+        customer's one-shot discount if the price included it.
         Returns the days to add to the paid period. Call under the user's row lock — a days /
         balance gift is once per customer. Touches only the customer's own rows: a counter
         shared by all buyers deadlocked with the referral reward, so the admin screen counts
         ``holidays_granted`` instead (holiday.paid_count)."""
         pricing = txn.pricing or {}
         offers = offers_from_snapshot(pricing)
-        # The holiday discount replaced the customer's own ones -> their one-shot is still theirs.
-        if not any(o.reward_type is HolidayRewardType.DISCOUNT for o in offers):
+        # Not part of this price (a holiday discount replaced it, or it was granted after the
+        # invoice was made) -> it is still the customer's. Invoices older than this field: any
+        # purchase without a holiday discount spends it.
+        holiday_price = any(o.reward_type is HolidayRewardType.DISCOUNT for o in offers)
+        if pricing.get("one_shot_pct", not holiday_price):
             self._subscriptions.apply_purchase_discount_reset(user, purchase_type)
         if not offers:
             return 0
@@ -415,6 +476,7 @@ class PurchaseService:
             "traffic_limit_bytes": req.traffic_limit_bytes,
             "device_limit": req.device_limit,
             "sale_campaign_id": quote.sale_campaign_id,
+            "one_shot_pct": quote.one_shot_pct,
         }
         if quote.holidays:
             snapshot["holidays"] = [o.snapshot() for o in quote.holidays]

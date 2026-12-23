@@ -62,6 +62,10 @@ class ReferralService:
         if referrer is None:
             return None
 
+        # Before the first insert that references them: two friends paying at once each held the
+        # foreign key's share lock on this row and then waited for the other to update it.
+        await uow.users.lock_for_update(referrer.id)
+
         # At-most-once: one earning per (referrer, source transaction).
         existing = await uow.referral_earnings.find_one(
             user_id=referrer.id, transaction_id=transaction_id

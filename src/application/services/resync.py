@@ -93,7 +93,8 @@ class RemnawaveResyncService:
                     await self._subscriptions.push_limits(
                         uow, sub, telegram_id=user.telegram_id if user else None
                     )
-                    if needs_enable:
+                    # push_limits re-read the row: a refund may have switched it off meanwhile
+                    if needs_enable and sub.status.is_usable:
                         # push_limits PATCHes limits but never flips status; a DISABLED user
                         # needs the explicit enable action, else self-heal is a no-op (#2).
                         await self._client.enable_user(panel_ref)
@@ -103,6 +104,8 @@ class RemnawaveResyncService:
                     )
                 except Exception as exc:
                     log.warning("resync heal failed", sub=sub.id, error=str(exc))
+                # push_limits locked the customer: don't hold hundreds of them to the end
+                await uow.commit()
         log.info(
             "resync done",
             checked=report.checked,

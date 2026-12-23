@@ -21,8 +21,10 @@ from src.core.config.remnawave import PanelAuthType, RemnawaveSettings
 from src.core.enums import Currency, SubscriptionStatus
 from src.infrastructure.database.models.subscription import Subscription
 from src.infrastructure.database.models.user import User
+from src.infrastructure.database.uow import UnitOfWork
 from src.infrastructure.remnawave.client import RemnawaveHttpClient
 from src.infrastructure.remnawave.connection import build_profile
+from tests.factories import make_user
 from tests.fakes import FakeRemnawaveClient
 
 BASE = "https://panel.example.com"
@@ -162,13 +164,11 @@ async def test_revoke_and_user_actions_hit_action_endpoints() -> None:
     assert revoked.subscription_url is not None and revoked.subscription_url.endswith("?r=1")
 
 
-async def test_renew_extends_expiry_and_updates_panel_on_mock() -> None:
+async def test_renew_extends_expiry_and_updates_panel_on_mock(uow: UnitOfWork) -> None:
     fake = FakeRemnawaveClient()
     service = SubscriptionService(RemnawaveService(fake))
     panel_uuid = uuid.uuid4()
-    user = User(id=1, telegram_id=5, referral_code="x", currency=Currency.RUB)
     sub = Subscription(
-        user_id=1,
         remnawave_uuid=panel_uuid,
         short_id="abc",
         status=SubscriptionStatus.ACTIVE,
@@ -176,10 +176,12 @@ async def test_renew_extends_expiry_and_updates_panel_on_mock() -> None:
         traffic_limit_bytes=0,
         internal_squads=["squad-1"],
     )
-    sub.user = user  # in-memory relationship, no session needed
-
     before = sub.expire_at
-    await service.renew(uow=None, subscription=sub, days=30)  # type: ignore[arg-type]
+    async with uow:
+        sub.user_id = (await make_user(uow)).id
+        await uow.subscriptions.add(sub)
+        await service.renew(uow, sub, days=30)
+        await uow.commit()
 
     assert sub.expire_at is not None and before is not None and sub.expire_at > before
     assert sub.status is SubscriptionStatus.ACTIVE

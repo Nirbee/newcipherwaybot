@@ -105,7 +105,13 @@ async def _apply_user_event(
                 SubscriptionStatus.ACTIVE if panel_user.is_enabled else SubscriptionStatus.DISABLED
             )
         sub.traffic_used_bytes = panel_user.traffic_used_bytes
-        if panel_user.expire_at is not None:
+        # The echo of our own renewal arrives before its payment is committed: taken over here,
+        # a retry of that payment would add the period a second time.
+        if (
+            panel_user.expire_at is not None
+            and await container.subscriptions.confirmed_expiry(sub, panel_user.expire_at)
+            == panel_user.expire_at
+        ):
             sub.expire_at = panel_user.expire_at
         # A link revoked on the panel side (panel UI / MultiScript, not our reset-link) must
         # stop working everywhere we trust the stored link — the Windows-app token cache

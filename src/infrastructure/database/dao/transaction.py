@@ -14,6 +14,9 @@ from src.infrastructure.database.base import utcnow
 from src.infrastructure.database.dao.base import BaseDAO
 from src.infrastructure.database.models.transaction import Transaction
 
+# ``Transaction.payment_method`` of an invoice whose Stars Telegram has charged.
+STARS_METHOD = "telegram_stars"
+
 
 class TransactionDAO(BaseDAO[Transaction]):
     model = Transaction
@@ -92,6 +95,26 @@ class TransactionDAO(BaseDAO[Transaction]):
                 Transaction.created_at > newer_than,
             )
             .order_by(Transaction.created_at)
+            .limit(limit)
+        )
+        return list((await self.session.scalars(stmt)).all())
+
+    async def list_stuck_stars(
+        self, *, older_than: dt.datetime, newer_than: dt.datetime, limit: int = 50
+    ) -> list[Transaction]:
+        """Telegram Stars that were charged but not delivered. ``updated_at`` is the moment the
+        charge id was saved: an invoice may be paid long after it was created."""
+        stmt = (
+            select(Transaction)
+            .where(
+                Transaction.status == TransactionStatus.PENDING,
+                Transaction.gateway_type.is_(None),
+                Transaction.payment_method == STARS_METHOD,
+                Transaction.external_id.is_not(None),
+                Transaction.updated_at < older_than,
+                Transaction.updated_at > newer_than,
+            )
+            .order_by(Transaction.updated_at)
             .limit(limit)
         )
         return list((await self.session.scalars(stmt)).all())

@@ -10,9 +10,11 @@ from typing import TYPE_CHECKING, Any
 from src.application.dto.panel import PanelRef, ProvisionSpec
 from src.application.dto.pricing import PurchaseRequest
 from src.application.services.ids import generate_short_id
+from src.application.services.panel_ledger import PanelExpiryLedger
 from src.application.services.remnawave import RemnawaveService
 from src.core.enums import PurchaseType, SubscriptionStatus
 from src.core.exceptions import PurchaseError
+from src.core.logging import get_logger
 from src.infrastructure.database.models.plan import Plan
 from src.infrastructure.database.models.subscription import Subscription
 from src.infrastructure.database.models.user import User
@@ -37,9 +39,15 @@ def _plan_snapshot(plan: Plan) -> dict[str, Any]:
     }
 
 
+log = get_logger(__name__)
+
+
 class SubscriptionService:
-    def __init__(self, remnawave: RemnawaveService) -> None:
+    def __init__(
+        self, remnawave: RemnawaveService, ledger: PanelExpiryLedger | None = None
+    ) -> None:
         self._remnawave = remnawave
+        self._ledger = ledger or PanelExpiryLedger()
 
     async def _fallback_squads(self, uow: UnitOfWork, *, is_trial: bool) -> tuple[str, ...]:
         """Squads to provision with when neither the request nor the plan names one.
@@ -224,6 +232,7 @@ class SubscriptionService:
         panel_ref = subscription.panel_ref
         if panel_ref is None:
             raise PurchaseError("cannot renew a subscription with no panel user")
+        await self._lock(uow, subscription)
         if telegram_id is not None:
             panel_ref = replace(panel_ref, telegram_id=telegram_id)
         if adopt_plan is not None and subscription.plan_id is None:
@@ -236,7 +245,7 @@ class SubscriptionService:
         panel_expire = (
             None
             if subscription.grace_until is not None
-            else await self._remnawave.panel_expiry(panel_ref)
+            else await self._confirmed_panel_expiry(subscription, panel_ref)
         )
         base = max(d for d in (now, subscription.expire_at, panel_expire) if d is not None)
         subscription.expire_at = base + dt.timedelta(days=days)
@@ -253,6 +262,7 @@ class SubscriptionService:
             internal_squads=tuple(subscription.internal_squads or ()),
             external_squad=subscription.external_squad,
         )
+        await self._ledger.note(subscription.id, before=panel_expire, target=subscription.expire_at)
         # the panel's expiry is already in the base — no second lookup
         await self._remnawave.apply(panel_ref, spec, allow_shorten=True)
         return subscription
@@ -319,6 +329,10 @@ class SubscriptionService:
             raise PurchaseError("cannot change a subscription with no panel user")
         if user.telegram_id is not None:
             panel_ref = replace(panel_ref, telegram_id=user.telegram_id)
+        await self._lock(uow, subscription)
+        # before the new period replaces the bot's date below: compared with that one, the
+        # customer's own committed renewals would look like writes the bot never confirmed
+        panel_expire = await self._confirmed_panel_expiry(subscription, panel_ref)
         bonus = bonus_days
         if carryover_trial and subscription.is_trial and subscription.expire_at is not None:
             remaining = (subscription.expire_at - dt.datetime.now(dt.UTC)).total_seconds()
@@ -362,7 +376,7 @@ class SubscriptionService:
         # unlimited devices or has no external squad, the old panel value must be CLEARED, not
         # left in place. create/renew keep the omit-semantics — only CHANGE opts into the clear.
         spec = replace(spec, reset_device_limit=True, reset_external_squad=True)
-        await self._push_keeping_panel_expiry(subscription, panel_ref, spec)
+        await self._push_keeping_panel_expiry(subscription, panel_ref, spec, panel_expire)
         return subscription
 
     async def push_limits(
@@ -374,6 +388,8 @@ class SubscriptionService:
             raise PurchaseError("subscription has no panel user")
         if telegram_id is not None:
             panel_ref = replace(panel_ref, telegram_id=telegram_id)
+        await self._lock(uow, subscription)
+        panel_expire = await self._confirmed_panel_expiry(subscription, panel_ref)
         spec = self._remnawave.build_spec(
             short_id=subscription.short_id,
             telegram_id=telegram_id,
@@ -383,18 +399,54 @@ class SubscriptionService:
             internal_squads=tuple(subscription.internal_squads or ()),
             external_squad=subscription.external_squad,
         )
-        await self._push_keeping_panel_expiry(subscription, panel_ref, spec)
+        await self._push_keeping_panel_expiry(subscription, panel_ref, spec, panel_expire)
         return subscription
 
+    @staticmethod
+    async def _lock(uow: UnitOfWork, subscription: Subscription) -> None:
+        """The customer's row lock, then the subscription as it is NOW. A payment settling next
+        to us has already written its expiry to the panel but not committed it: without waiting
+        for it, its paid days would look like a rolled-back write and be taken away."""
+        await uow.flush()  # keep the caller's own changes: refresh() reloads every column
+        await uow.users.lock_for_update(subscription.user_id)
+        await uow.session.refresh(subscription)
+
     async def _push_keeping_panel_expiry(
-        self, subscription: Subscription, panel_ref: PanelRef, spec: ProvisionSpec
+        self,
+        subscription: Subscription,
+        panel_ref: PanelRef,
+        spec: ProvisionSpec,
+        current: dt.datetime | None,
     ) -> None:
-        """Push ``spec`` without moving the panel's expiry back; when the panel's is later
-        (extended there directly), the bot's row takes it over too."""
-        kept = await self._remnawave.keep_panel_expiry(panel_ref, spec)
-        if kept.expire_at != spec.expire_at:
-            subscription.expire_at = kept.expire_at
-        await self._remnawave.apply(panel_ref, kept, allow_shorten=True)
+        """Push ``spec`` without moving the panel's expiry (``current``) back; when the panel's
+        is later (extended there directly), the bot's row takes it over too."""
+        if current is not None and current > spec.expire_at:
+            log.info(
+                "panel expiry kept",
+                subscription_id=subscription.id,
+                bot=spec.expire_at.isoformat(),
+                panel=current.isoformat(),
+            )
+            spec = replace(spec, expire_at=current)
+            subscription.expire_at = current
+        await self._ledger.note(subscription.id, before=current, target=spec.expire_at)
+        await self._remnawave.apply(panel_ref, spec, allow_shorten=True)
+
+    async def _confirmed_panel_expiry(
+        self, subscription: Subscription, panel_ref: PanelRef
+    ) -> dt.datetime | None:
+        return await self.confirmed_expiry(
+            subscription, await self._remnawave.panel_expiry(panel_ref)
+        )
+
+    async def confirmed_expiry(
+        self, subscription: Subscription, panel_expiry: dt.datetime | None
+    ) -> dt.datetime | None:
+        """The panel's expiry without a renewal of ours whose DB transaction was rolled back
+        (see :mod:`panel_ledger`)."""
+        return await self._ledger.confirmed(
+            subscription.id, bot=subscription.expire_at, panel=panel_expiry
+        )
 
     async def enter_grace(
         self,

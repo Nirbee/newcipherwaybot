@@ -7,6 +7,7 @@ import datetime as dt
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from src.application.services.purchase import DISCOUNT_SPENT_NOTE
 from src.core.dates import fmt_date
 from src.core.enums import PurchaseType, RouterDeviceStatus, TransactionStatus, TransactionType
 from src.core.logging import get_logger
@@ -417,6 +418,11 @@ async def _notify_paid(container: object, payment_id: UUID) -> None:
                 amount=amount,
                 balance=balance,
             )
+            if (txn.pricing or {}).get("discount_spent"):
+                # said even when the owner switched the top-up message off: the customer
+                # paid for a subscription and got none
+                text = f"{text or f'✅ Оплата {amount} получена.'}\n\n{DISCOUNT_SPENT_NOTE}"
+                mail_values["note"] = DISCOUNT_SPENT_NOTE
             mail_event, mail_values["balance"] = "balance_topup", balance
         elif txn.type is TransactionType.SUBSCRIPTION_PAYMENT:
             plan_name, expire = "", ""
@@ -564,6 +570,15 @@ async def _reconcile_pending(
             limit=_RECONCILE_PAGE,
         )
         rows = {g.type: g for g in await uow.payment_gateways.list() if g.is_active}
+        stars = await uow.transactions.list_stuck_stars(
+            older_than=now - dt.timedelta(seconds=90), newer_than=floor, limit=_RECONCILE_PAGE
+        )
+    # Charged Stars have no provider to poll: the saved charge id is the proof of payment.
+    for txn in stars:
+        with contextlib.suppress(Exception):  # Redis hiccup — the next sweep tries again
+            # one task retries for a couple of minutes on its own: don't pile them up
+            if await container.redis.set(f"reconcile:stars:{txn.payment_id}", "1", nx=True, ex=240):
+                await process_payment.kiq(str(txn.payment_id), TransactionStatus.COMPLETED.value)
     if paginate:
         with contextlib.suppress(Exception):
             if len(stuck) == _RECONCILE_PAGE:  # more behind — next wide sweep continues here
@@ -729,7 +744,13 @@ async def expire_orphaned_subscriptions() -> int:
         patterns = parse_patterns(
             str(await container.bot_config.value(uow, "PANEL_SERVICE_USERNAMES") or "")
         )
-        pulled = await pull_from_panel(uow, panel_users, now, service_patterns=patterns)
+        pulled = await pull_from_panel(
+            uow,
+            panel_users,
+            now,
+            service_patterns=patterns,
+            confirmed_expiry=container.subscriptions.confirmed_expiry,
+        )
         report = await expire_orphaned(uow, panel_users, now, client=container.remnawave_client)
         await uow.commit()
     if pulled.over_limit:
@@ -872,6 +893,8 @@ async def apply_grace() -> int:
     and the whole transition is idempotent: a sub already in grace isn't re-entered, and a
     cooldown stops grace being farmed on every expiry.
     """
+    from src.infrastructure.database.dao.subscription import GRACE_CANDIDATE_STATUS
+
     container = get_container()
     now = dt.datetime.now(dt.UTC)
     started: list[tuple[int, int, int, str]] = []  # (telegram_id, days, gb, plan)
@@ -884,37 +907,50 @@ async def apply_grace() -> int:
         cooldown = int(await container.bot_config.value(uow, "GRACE_COOLDOWN_DAYS") or 0)
         if days <= 0:
             return 0
-        # Close lapsed windows first, then enrol the freshly expired.
-        for sub in await uow.subscriptions.grace_expired(now, limit=500):
-            user = await uow.users.get(sub.user_id)
-            try:
-                await container.subscriptions.end_grace(uow, sub)
-            except Exception as exc:
-                log.warning("grace end failed", sub=sub.id, error=str(exc))
-                continue
-            if user and user.telegram_id:
-                ended.append((user.telegram_id, str((sub.plan_snapshot or {}).get("name") or "")))
         cutoff = now - dt.timedelta(days=cooldown)
-        for sub in await uow.subscriptions.grace_candidates(
-            now, lookback=dt.timedelta(days=2), cooldown_cutoff=cutoff, limit=500
-        ):
-            user = await uow.users.get(sub.user_id)
-            try:
-                await container.subscriptions.enter_grace(
-                    uow,
-                    sub,
-                    days=days,
-                    traffic_gb=gb,
-                    telegram_id=user.telegram_id if user else None,
-                )
-            except Exception as exc:
-                log.warning("grace enter failed", sub=sub.id, error=str(exc))
-                continue
-            if user and user.telegram_id:
-                started.append(
-                    (user.telegram_id, days, gb, str((sub.plan_snapshot or {}).get("name") or ""))
-                )
-        await uow.commit()
+        # Close lapsed windows first, then enrol the freshly expired.
+        due = [
+            (sub.id, sub.user_id, True)
+            for sub in await uow.subscriptions.grace_expired(now, limit=500)
+        ] + [
+            (sub.id, sub.user_id, False)
+            for sub in await uow.subscriptions.grace_candidates(
+                now, lookback=dt.timedelta(days=2), cooldown_cutoff=cutoff, limit=500
+            )
+        ]
+    for sub_id, user_id, ending in due:
+        try:
+            async with container.uow() as uow:
+                # Under the customer's lock and re-checked: a payment made since the list was
+                # read must not get the grace limits (or the switch-off) on top of it.
+                user = await uow.users.lock_for_update(user_id)
+                sub = await uow.subscriptions.get(sub_id)
+                if sub is None or user is None or sub.user_id != user_id:
+                    continue
+                plan = str((sub.plan_snapshot or {}).get("name") or "")
+                if ending:
+                    if sub.grace_until is None or sub.grace_until > now:
+                        continue
+                    await container.subscriptions.end_grace(uow, sub)
+                else:
+                    if (
+                        sub.grace_until is not None
+                        or sub.expire_at is None
+                        or sub.expire_at > now
+                        or sub.status not in GRACE_CANDIDATE_STATUS
+                    ):
+                        continue
+                    await container.subscriptions.enter_grace(
+                        uow, sub, days=days, traffic_gb=gb, telegram_id=user.telegram_id
+                    )
+                await uow.commit()
+        except Exception as exc:
+            log.warning("grace step failed", sub=sub_id, ending=ending, error=str(exc))
+            continue
+        if user.telegram_id and ending:
+            ended.append((user.telegram_id, plan))
+        elif user.telegram_id:
+            started.append((user.telegram_id, days, gb, plan))
     for tg, d, g, plan in started:
         await _lifecycle_dm(container, tg, "grace_started", days=d, gb=g, plan=plan)
     for tg, plan in ended:
@@ -2097,6 +2133,8 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
     Returns True on a successful renewal."""
     from typing import cast
 
+    from sqlalchemy import select
+
     from src.application.dto.pricing import PurchaseRequest
     from src.application.services.subscription import _plan_snapshot
     from src.core.enums import Currency, PurchaseType, SubscriptionStatus
@@ -2113,8 +2151,22 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
         # runs both snapshot this sub_id; without this a slow run A renews, then run B (holding
         # the same snapshot) charges again for the same period. A already pushed expire_at past
         # the horizon, so the re-check makes B bail (double-charge guard).
-        sub = await uow.session.get(Subscription, subscription_id, with_for_update=True)
-        if sub is None or not sub.autopay_enabled or sub.plan_id is None:
+        # The customer's row first, like every purchase does: the other order deadlocked with a
+        # payment of the same customer.
+        owner_id = await uow.session.scalar(
+            select(Subscription.user_id).where(Subscription.id == subscription_id)
+        )
+        user = await uow.users.lock_for_update(owner_id) if owner_id is not None else None
+        sub = await uow.session.get(
+            Subscription, subscription_id, with_for_update=True, populate_existing=True
+        )
+        if (
+            sub is None
+            or user is None
+            or sub.user_id != user.id
+            or not sub.autopay_enabled
+            or sub.plan_id is None
+        ):
             return False
         if (
             sub.status not in (SubscriptionStatus.ACTIVE, SubscriptionStatus.LIMITED)
@@ -2122,9 +2174,8 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
             or sub.expire_at > horizon
         ):
             return False  # already renewed this window (or no longer due)
-        user = await uow.users.get(sub.user_id)
         plan = await uow.plans.get_with_durations(sub.plan_id)
-        if user is None or plan is None or not plan.durations:
+        if plan is None or not plan.durations:
             return False
         duration = next(
             (d for d in plan.durations if d.days == sub.autopay_period_days), plan.durations[0]
@@ -2167,6 +2218,7 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
                 user_id=user.id,
                 type=TT.SUBSCRIPTION_PAYMENT,
                 status=TS.COMPLETED,
+                completed_at=utcnow(),
                 amount_minor=price,
                 currency=Currency.RUB,
                 purchase_type=PurchaseType.RENEW,
@@ -2174,7 +2226,6 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
                 pricing=c.purchase.pricing_snapshot(req, quote),
             )
             await uow.transactions.add(txn)
-            # the debit above holds the user's row lock
             gift_days = await c.purchase.settle_promos(uow, user, txn, PurchaseType.RENEW)
             await c.subscriptions.renew(
                 uow, sub, days=duration.days + gift_days, telegram_id=user.telegram_id, paid=True
@@ -2292,6 +2343,12 @@ async def _autopay_charge_card(c: AppContainer, subscription_id: int) -> bool:
     if result.status is TransactionStatus.COMPLETED and moved:
         expire_s = ""
         async with c.uow() as uow:
+            settled = await uow.transactions.get_by_payment_id(payment_id)
+            if settled is not None and settled.type is TransactionType.DEPOSIT:
+                # its one-shot discount was spent meanwhile: the money is on the balance and
+                # the next run renews from there
+                await _notify_paid(c, payment_id)
+                return False
             sub2 = await uow.subscriptions.get(subscription_id)
             if sub2 is not None and sub2.expire_at:
                 expire_s = fmt_date(sub2.expire_at)

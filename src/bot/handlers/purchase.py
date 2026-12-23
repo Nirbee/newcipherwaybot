@@ -22,6 +22,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, LabeledPrice, Message, PreCheckoutQuery
 
 from src.application.dto.pricing import PriceQuote, PurchaseRequest
+from src.application.services.purchase import DISCOUNT_SPENT_NOTE
 from src.bot.banners import render_screen
 from src.bot.gate import ensure_channel
 from src.bot.keyboards import simple_keyboard
@@ -43,6 +44,7 @@ from src.core.exceptions import (
     RemnawaveError,
 )
 from src.core.logging import get_logger
+from src.infrastructure.database.dao.transaction import STARS_METHOD
 from src.infrastructure.database.models.transaction import Transaction
 from src.infrastructure.database.models.user import User
 from src.infrastructure.di import AppContainer
@@ -1288,7 +1290,7 @@ async def check_payment(cb: CallbackQuery, container: AppContainer, db_user: Use
                 uow, payment_id=payment_id, status=result.status, amount_minor=amount_minor
             )
             await uow.commit()
-    except (DomainError, RemnawaveError) as exc:
+    except Exception as exc:  # whatever it was, the reconciler finishes a paid invoice
         log.error("paycheck fulfilment failed", payment_id=str(payment_id), error=str(exc))
         await cb.answer(
             "Оплата найдена! Зачисление завершится автоматически в течение пары минут.",
@@ -1301,7 +1303,11 @@ async def check_payment(cb: CallbackQuery, container: AppContainer, db_user: Use
         if settled.type is TransactionType.DEPOSIT:
             from src.infrastructure.taskiq.tasks import _try_auto_purchase
 
-            await cb.answer("✅ Оплата зачислена на баланс!", show_alert=True)
+            spent = (settled.pricing or {}).get("discount_spent")
+            await cb.answer(
+                DISCOUNT_SPENT_NOTE if spent else "✅ Оплата зачислена на баланс!",
+                show_alert=True,
+            )
             await _try_auto_purchase(container, payment_id)
         else:
             await _show_activated(cb, container, txn.user_id)
@@ -1329,6 +1335,12 @@ async def pre_checkout(query: PreCheckoutQuery, container: AppContainer) -> None
         return
     async with container.uow() as uow:
         txn = await uow.transactions.get_by_payment_id(payment_id)
+        owner = await uow.users.get(txn.user_id) if txn is not None else None
+        spent = (
+            txn is not None
+            and owner is not None
+            and await container.purchase.discount_spent(uow, owner, txn)
+        )
     if txn is None:
         await query.answer(ok=False, error_message="Счёт не найден — открой оплату заново.")
         return
@@ -1336,6 +1348,17 @@ async def pre_checkout(query: PreCheckoutQuery, container: AppContainer) -> None
         await query.answer(
             ok=False,
             error_message="Этот счёт уже обработан. Если оплата не зачислена — напиши в поддержку.",
+        )
+        return
+    if txn.external_id and txn.gateway_type is None:
+        # already charged, the delivery is being retried: a second charge would buy nothing
+        await query.answer(
+            ok=False, error_message="Этот счёт уже оплачен, зачисление завершится автоматически."
+        )
+        return
+    if spent:
+        await query.answer(
+            ok=False, error_message="Скидка из счёта уже использована — открой оплату заново."
         )
         return
     # Stars invoices never expire: without this a promo price could be stocked up on and paid
@@ -1377,6 +1400,7 @@ async def successful_payment(message: Message, container: AppContainer, db_user:
             ref = await uow.transactions.get_by_payment_id(payment_id)
             if ref is not None and not ref.external_id and sp.telegram_payment_charge_id:
                 ref.external_id = sp.telegram_payment_charge_id
+                ref.payment_method = STARS_METHOD  # the reconciler finishes it if we can't
                 await uow.commit()
 
     moved = False
@@ -1386,7 +1410,7 @@ async def successful_payment(message: Message, container: AppContainer, db_user:
                 uow, payment_id=payment_id, status=TransactionStatus.COMPLETED
             )
             await uow.commit()
-    except (DomainError, RemnawaveError) as exc:
+    except Exception as exc:  # any error: the stars are already charged
         log.error("stars fulfilment failed", error=str(exc))
         # Durable fallback: the worker task retries with in-task backoff and is CAS-idempotent,
         # so «разбираемся» is true — the payment settles without a human as soon as the
@@ -1456,9 +1480,10 @@ async def successful_payment(message: Message, container: AppContainer, db_user:
                 amount=fmt_money(txn.amount_minor),
                 balance=balance,
             )
-        await message.answer(
-            text or f"✅ <b>Баланс пополнен.</b>\nТекущий баланс: {balance}", parse_mode="HTML"
-        )
+        text = text or f"✅ <b>Баланс пополнен.</b>\nТекущий баланс: {balance}"
+        if (txn.pricing or {}).get("discount_spent"):
+            text += f"\n\n{DISCOUNT_SPENT_NOTE}"
+        await message.answer(text, parse_mode="HTML")
         # Stars is the in-bot top-up path too, so it must complete a stashed «smart cart»
         # purchase just like the out-of-band webhook path does (PAY-1). No-ops without a cart.
         from src.infrastructure.taskiq.tasks import _try_auto_purchase

@@ -48,6 +48,8 @@ class PriceQuote:
     components: dict[str, int] = field(default_factory=dict)  # component -> minor units
     sale_campaign_id: int | None = None  # limited-quota sale applied (consumed at fulfilment)
     # Promo-calendar offers this purchase gets (frozen on the transaction, given at fulfilment).
+    # the customer's one-shot discount (promo code, win-back) counted in ``discount_pct``
+    one_shot_pct: int = 0
     holidays: tuple[HolidayOffer, ...] = ()
 
     @property

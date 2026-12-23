@@ -19,6 +19,8 @@ from src.application.services.clients import (
     expire_orphaned,
 )
 from src.application.services.panel_guard import DEFAULT_SERVICE_USERNAMES, parse_patterns
+from src.application.services.remnawave import RemnawaveService
+from src.application.services.subscription import SubscriptionService
 from src.core.enums import SubscriptionStatus, UserStatus
 from src.infrastructure.database.models.subscription import Subscription
 from src.infrastructure.database.uow import UnitOfWork
@@ -353,6 +355,7 @@ async def test_hourly_task_expires_orphans_and_tolerates_a_dead_panel(
     class _Container:
         remnawave_client = fake
         bot_config = BotConfigService()
+        subscriptions = SubscriptionService(RemnawaveService(fake))
 
         def uow(self) -> UnitOfWork:
             return uow
@@ -390,6 +393,7 @@ async def test_hourly_task_alerts_instead_of_mass_expiring(
     class _Container:
         remnawave_client = fake
         bot_config = BotConfigService()
+        subscriptions = SubscriptionService(RemnawaveService(fake))
 
         def uow(self) -> UnitOfWork:
             return uow

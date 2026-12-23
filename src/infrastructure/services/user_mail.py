@@ -155,10 +155,11 @@ async def send_template_email(
     *,
     button_label: str = "",
     button_url: str = "",
+    note: str = "",
     **values: Any,
 ) -> bool:
-    """Render the owner's letter ``event`` and send it (text + HTML). False when the owner
-    disabled the letter, mail isn't configured or SMTP failed. Never raises."""
+    """Render the owner's letter ``event`` and send it (text + HTML), ``note`` under it. False
+    when the owner disabled the letter, mail isn't configured or SMTP failed. Never raises."""
     from src.web.routes.admin.notifications import email_template
 
     try:
@@ -172,6 +173,8 @@ async def send_template_email(
         if rendered is None:
             return False  # the owner switched this letter off
         subject, text = rendered
+        if note:
+            text = f"{text}\n\n{note}"
         mailer = await container.build_mailer()
         button = (button_label, button_url) if button_label and button_url else None
         return await mailer.send(

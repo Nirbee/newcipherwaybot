@@ -29,7 +29,7 @@ import csv
 import datetime as dt
 import io
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -57,6 +57,7 @@ log = get_logger(__name__)
 ONLINE_WINDOW = dt.timedelta(minutes=2)
 # Bot and panel expiries closer than this are «the same» (clock skew, the v3 near-now clamp).
 _DRIFT = dt.timedelta(hours=1)
+ConfirmedExpiry = Callable[[Subscription, dt.datetime | None], Awaitable[dt.datetime | None]]
 # A far-future expiry is how «бессрочно» is stored (now + UNLIMITED_EXPIRE_DAYS, or 2099).
 _FOREVER_AFTER = dt.timedelta(days=UNLIMITED_EXPIRE_DAYS // 2)
 _LIVE = frozenset({"active", "trial", "limited", "grace"})
@@ -728,6 +729,7 @@ async def pull_from_panel(
     *,
     service_patterns: tuple[str, ...],
     limit: int = PULL_LIMIT,
+    confirmed_expiry: ConfirmedExpiry | None = None,
 ) -> PullReport:
     """Take over the expiry the panel has when it is LATER than the bot's by more than an hour
     and the panel user is ACTIVE — the owner extended someone in the panel (MultiScript)
@@ -737,7 +739,10 @@ async def pull_from_panel(
     Only the bot's DB is written. Skipped: grace windows (their panel expiry is artificial),
     service accounts, DISABLED/PENDING subs, a panel user two subs point at, and a revival that
     would clash with another live sub of the same plan. More than ``limit`` changes at once ->
-    nothing is changed (``over_limit``; the caller alerts). Caller commits."""
+    nothing is changed (``over_limit``; the caller alerts). Caller commits.
+
+    ``confirmed_expiry`` (SubscriptionService) takes out a renewal of the bot's own that was
+    rolled back: taken over here, its retry would add the period a second time."""
     report = PullReport()
     if not panel_users:
         return report
@@ -773,6 +778,12 @@ async def pull_from_panel(
             continue
         if bot_end is not None and panel_end - bot_end <= _DRIFT:
             continue
+        if confirmed_expiry is not None:
+            panel_end = await confirmed_expiry(sub, panel_end)
+            if panel_end is None or panel_end <= now:
+                continue
+            if bot_end is not None and panel_end - bot_end <= _DRIFT:
+                continue
         candidates.append((sub, panel_end))
     report.candidates = len(candidates)
     if len(candidates) > limit:

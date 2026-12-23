@@ -193,6 +193,11 @@ class PaymentService:
         return False
 
     async def _fulfill(self, uow: UnitOfWork, txn: Transaction) -> None:
+        if (
+            txn.type is TransactionType.SUBSCRIPTION_PAYMENT
+            and await self._purchase.credit_if_discount_spent(uow, txn)
+        ):
+            log.info("one-shot discount already spent, credited", payment_id=str(txn.payment_id))
         if txn.type is TransactionType.SUBSCRIPTION_PAYMENT:
             await self._purchase.fulfill(uow, txn)
         elif txn.type is TransactionType.DEPOSIT:

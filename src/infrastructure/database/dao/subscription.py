@@ -16,7 +16,7 @@ _USABLE = (SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL, SubscriptionStat
 # Grace entry looks at paid subs that just crossed expiry — ACTIVE/LIMITED, or already flipped
 # EXPIRED by the panel/resync in the same window. Bounded by a look-back so enabling the feature
 # never sweeps the whole historical backlog of long-dead subs.
-_GRACE_CANDIDATE_STATUS = (
+GRACE_CANDIDATE_STATUS = (
     SubscriptionStatus.ACTIVE,
     SubscriptionStatus.LIMITED,
     SubscriptionStatus.EXPIRED,
@@ -100,7 +100,7 @@ class SubscriptionDAO(BaseDAO[Subscription]):
         stmt = (
             select(Subscription)
             .where(
-                Subscription.status.in_(_GRACE_CANDIDATE_STATUS),
+                Subscription.status.in_(GRACE_CANDIDATE_STATUS),
                 Subscription.is_trial.is_(False),
                 Subscription.remnawave_uuid.is_not(None),
                 Subscription.grace_until.is_(None),
