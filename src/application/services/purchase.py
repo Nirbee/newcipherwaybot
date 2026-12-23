@@ -7,17 +7,20 @@ immediately. ``fulfill`` provisions the subscription. Payment-driven fulfilment 
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from src.application.common.events import EventBus
 from src.application.dto.pricing import PriceQuote, PurchaseRequest
 from src.application.events import SubscriptionPurchased
+from src.application.services.holiday import not_used_yet, offers_from_snapshot
 from src.application.services.pricing import PricingService
 from src.application.services.subscription import SubscriptionService, _plan_snapshot
 from src.core.constants import BYTES_PER_GB
 from src.core.enums import (
     Currency,
+    HolidayRewardType,
     PurchaseType,
     SubscriptionStatus,
     TransactionStatus,
@@ -30,6 +33,7 @@ from src.infrastructure.database.models.transaction import Transaction
 
 if TYPE_CHECKING:
     from src.application.services.bot_config import BotConfigService
+    from src.infrastructure.database.models.user import User
     from src.infrastructure.database.uow import UnitOfWork
 
 # The hidden service plan constructor purchases hang off (snapshot + subscriptions.plan_id FK).
@@ -79,7 +83,7 @@ class PurchaseService:
             currency=req.currency,
             purchase_type=req.purchase_type,
             plan_snapshot=snapshot,
-            pricing=self._pricing_snapshot(req, quote),
+            pricing=self.pricing_snapshot(req, quote),
         )
         await uow.transactions.add(txn)
 
@@ -270,13 +274,11 @@ class PurchaseService:
         )
         # Money actually came in (not a 100%-off promo purchase): a renewed trial is paid now.
         paid = txn.amount_minor > 0
-        subscription = await self._provision(uow, user=user, plan=plan, req=req, paid=paid)
-        self._subscriptions.apply_purchase_discount_reset(user, req.purchase_type)
-        sale_id = (txn.pricing or {}).get("sale_campaign_id")
-        if sale_id:
-            import datetime as _dt
-
-            await uow.sales.consume(int(sale_id), _dt.datetime.now(_dt.UTC))
+        gift_days = await self.settle_promos(uow, user, txn, req.purchase_type)
+        subscription = await self._provision(
+            uow, user=user, plan=plan, req=req, paid=paid, gift_days=gift_days
+        )
+        await self.consume_sale(uow, txn)
         await uow.flush()  # populate subscription.id
         # Link the payment to the subscription it provisioned — the plan-change credit
         # (PricingService._change_credit) needs this to value the unused remainder.
@@ -292,12 +294,54 @@ class PurchaseService:
         )
         return subscription
 
+    async def settle_promos(
+        self, uow: UnitOfWork, user: User, txn: Transaction, purchase_type: PurchaseType
+    ) -> int:
+        """Hand out the promo-calendar gifts frozen on this completed purchase and spend the
+        customer's one-shot discount (kept when the holiday discount was applied instead of it).
+        Returns the days to add to the paid period. Call under the user's row lock — a days /
+        balance gift is once per customer. Touches only the customer's own rows: a counter
+        shared by all buyers deadlocked with the referral reward, so the admin screen counts
+        ``holidays_granted`` instead (holiday.paid_count)."""
+        pricing = txn.pricing or {}
+        offers = offers_from_snapshot(pricing)
+        # The holiday discount replaced the customer's own ones -> their one-shot is still theirs.
+        if not any(o.reward_type is HolidayRewardType.DISCOUNT for o in offers):
+            self._subscriptions.apply_purchase_discount_reset(user, purchase_type)
+        if not offers:
+            return 0
+        granted = await not_used_yet(uow, user.id, offers, exclude_transaction_id=txn.id)
+        txn.pricing = {**pricing, "holidays_granted": [o.snapshot() for o in granted]}
+        gift_days = 0
+        for offer in granted:
+            if offer.reward_type is HolidayRewardType.DAYS:
+                gift_days += offer.value
+            elif offer.reward_type is HolidayRewardType.BALANCE:
+                await uow.users.increment_balance(user, offer.value)
+        return gift_days
+
+    async def consume_sale(self, uow: UnitOfWork, txn: Transaction) -> None:
+        """Count the purchase against its sale's quota. Call after the panel write: the row is
+        shared by all buyers, so its lock must not be held through a slow panel call."""
+        sale_id = (txn.pricing or {}).get("sale_campaign_id")
+        if sale_id:
+            await uow.sales.consume(int(sale_id), dt.datetime.now(dt.UTC))
+
     async def _provision(
-        self, uow: UnitOfWork, *, user: Any, plan: Any, req: PurchaseRequest, paid: bool = True
+        self,
+        uow: UnitOfWork,
+        *,
+        user: Any,
+        plan: Any,
+        req: PurchaseRequest,
+        paid: bool = True,
+        gift_days: int = 0,
     ) -> Subscription:
-        """Route fulfilment by purchase type so a paid RENEW/CHANGE never mints a duplicate."""
+        """Route fulfilment by purchase type so a paid RENEW/CHANGE never mints a duplicate.
+        ``gift_days`` (promo calendar) go on top of the paid period."""
         if req.purchase_type is PurchaseType.NEW:
-            return await self._subscriptions.grant(uow, user=user, plan=plan, req=req)
+            gifted = replace(req, duration_days=req.duration_days + gift_days)
+            return await self._subscriptions.grant(uow, user=user, plan=plan, req=gifted)
         if req.purchase_type is PurchaseType.RENEW:
             if req.subscription_id is None:
                 raise PurchaseError("RENEW requires subscription_id")
@@ -315,7 +359,7 @@ class PurchaseService:
             return await self._subscriptions.renew(
                 uow,
                 sub,
-                days=req.duration_days,
+                days=req.duration_days + gift_days,
                 telegram_id=user.telegram_id,
                 adopt_plan=plan if sub.plan_id is None else None,
                 paid=paid,  # a paid renewal of a trial (a router one, say) ends the trial
@@ -339,7 +383,7 @@ class PurchaseService:
                 plan=plan,
                 req=req,
                 carryover_trial=carryover,
-                bonus_days=bonus_days,
+                bonus_days=bonus_days + gift_days,
             )
         if req.purchase_type is PurchaseType.TRAFFIC_TOPUP:
             if req.subscription_id is None or req.traffic_pack_id is None:
@@ -355,7 +399,7 @@ class PurchaseService:
         raise PurchaseError(f"purchase_type {req.purchase_type.value} is not supported yet")
 
     @staticmethod
-    def _pricing_snapshot(req: PurchaseRequest, quote: PriceQuote) -> dict[str, Any]:
+    def pricing_snapshot(req: PurchaseRequest, quote: PriceQuote) -> dict[str, Any]:
         snapshot: dict[str, Any] = {
             "plan_id": req.plan_id,
             "duration_days": req.duration_days,
@@ -372,6 +416,8 @@ class PurchaseService:
             "device_limit": req.device_limit,
             "sale_campaign_id": quote.sale_campaign_id,
         }
+        if quote.holidays:
+            snapshot["holidays"] = [o.snapshot() for o in quote.holidays]
         if req.pin_subscription and req.subscription_id is not None:
             snapshot["pinned_subscription_id"] = req.subscription_id
         return snapshot

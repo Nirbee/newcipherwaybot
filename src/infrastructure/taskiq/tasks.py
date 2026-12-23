@@ -1608,10 +1608,17 @@ async def send_winback_offers() -> int:
 
 @broker.task(schedule=[{"cron": "*/5 * * * *"}])
 async def send_holiday_promos() -> int:
-    """Holiday-calendar promos (screen 08): on the day, at the configured time."""
+    """Holiday-calendar promos (screen 08): on the day, at the configured time. The offer itself
+    is applied by PricingService / PurchaseService (application/services/holiday.py)."""
+    import asyncio
+    import contextlib
+
     from aiogram import Bot
+    from aiogram.exceptions import TelegramRetryAfter
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
     from sqlalchemy import select
 
+    from src.application.services.holiday import message_text
     from src.core.enums import UserStatus
     from src.infrastructure.database.models.user import User
 
@@ -1622,21 +1629,31 @@ async def send_holiday_promos() -> int:
             h
             for h in await uow.holidays.ordered()
             if h.enabled
+            and h.value > 0
             and h.month == now_msk.month
             and h.day == now_msk.day
             and _time_matches(h.send_time, now_msk)
         ]
         if not holidays:
             return 0
+        miniapp_url = str(await container.bot_config.value(uow, "SUBSCRIPTION_MINI_APP_URL") or "")
         rows = (
             await uow.session.execute(
                 select(User.telegram_id).where(
-                    User.telegram_id.is_not(None), User.status == UserStatus.ACTIVE
+                    User.telegram_id.is_not(None),
+                    User.status == UserStatus.ACTIVE,
+                    User.bot_blocked_at.is_(None),
                 )
             )
         ).all()
         chat_ids = [int(tg) for (tg,) in rows]
 
+    button = (
+        InlineKeyboardButton(text="Продлить", web_app=WebAppInfo(url=miniapp_url))
+        if miniapp_url.startswith("https://")
+        else InlineKeyboardButton(text="Продлить", callback_data="act:buy:0")
+    )
+    markup = InlineKeyboardMarkup(inline_keyboard=[[button]])
     sent_total = 0
     bot = Bot(token=container.settings.bot.token)
     try:
@@ -1644,28 +1661,17 @@ async def send_holiday_promos() -> int:
             key = f"holiday:{now_msk.year}:{h.id}"
             if not await container.redis.set(key, "1", nx=True, ex=86400 * 2):
                 continue  # already sent this year
-            if h.reward_type.value == "discount":
-                text = f"🎉 {h.name}! Скидка -{h.value}% на продление — только сегодня!"
-            elif h.reward_type.value == "days":
-                text = f"🎉 {h.name}! Дарим +{h.value} дней при продлении сегодня!"
-            else:
-                text = f"🎉 {h.name}! Бонус {h.value / 100:.0f} ₽ на баланс за продление сегодня!"
-            import asyncio
-
-            from aiogram.exceptions import TelegramRetryAfter
-
+            text = message_text(h, now_msk.date())
             sent = 0
             for chat_id in chat_ids:
                 try:
-                    await bot.send_message(chat_id, text)
+                    await bot.send_message(chat_id, text, reply_markup=markup)
                     sent += 1
                 except TelegramRetryAfter as exc:  # flood control — wait and retry once
                     await asyncio.sleep(exc.retry_after)
-                    try:
-                        await bot.send_message(chat_id, text)
+                    with contextlib.suppress(Exception):
+                        await bot.send_message(chat_id, text, reply_markup=markup)
                         sent += 1
-                    except Exception:
-                        pass
                 except Exception:
                     pass
 
@@ -1674,9 +1680,7 @@ async def send_holiday_promos() -> int:
             async with container.uow() as uow:
                 row = await uow.holidays.get(h.id)
                 if row is not None:
-                    results = dict(row.results)
-                    results[str(now_msk.year)] = {"sent": sent}
-                    row.results = results
+                    row.results = {**row.results, str(now_msk.year): {"sent": sent}}
                     await uow.commit()
     finally:
         await bot.session.close()
@@ -2159,21 +2163,23 @@ async def _autopay_one(container: object, subscription_id: int, horizon: dt.date
             # concurrent checkout/withdrawal and could drive the wallet negative otherwise.
             if not await uow.users.debit_balance_guarded(user, price):
                 return False  # balance dropped between read and debit — retry next window
-            await uow.transactions.add(
-                Transaction(
-                    user_id=user.id,
-                    type=TT.SUBSCRIPTION_PAYMENT,
-                    status=TS.COMPLETED,
-                    amount_minor=price,
-                    currency=Currency.RUB,
-                    purchase_type=PurchaseType.RENEW,
-                    plan_snapshot=_plan_snapshot(plan),
-                    pricing={"duration_days": duration.days, "subscription_id": sub.id},
-                )
+            txn = Transaction(
+                user_id=user.id,
+                type=TT.SUBSCRIPTION_PAYMENT,
+                status=TS.COMPLETED,
+                amount_minor=price,
+                currency=Currency.RUB,
+                purchase_type=PurchaseType.RENEW,
+                plan_snapshot=_plan_snapshot(plan),
+                pricing=c.purchase.pricing_snapshot(req, quote),
             )
+            await uow.transactions.add(txn)
+            # the debit above holds the user's row lock
+            gift_days = await c.purchase.settle_promos(uow, user, txn, PurchaseType.RENEW)
             await c.subscriptions.renew(
-                uow, sub, days=duration.days, telegram_id=user.telegram_id, paid=True
+                uow, sub, days=duration.days + gift_days, telegram_id=user.telegram_id, paid=True
             )
+            await c.purchase.consume_sale(uow, txn)
             await uow.commit()
             await _lifecycle_dm(
                 c,

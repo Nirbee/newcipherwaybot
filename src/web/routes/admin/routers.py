@@ -25,6 +25,7 @@ from src.application.services import game_pulse
 from src.application.services import router_onboarding as onboarding
 from src.application.services.router_config import is_router_location
 from src.core.enums import (
+    Currency,
     PaymentGatewayType,
     PlanCategory,
     RouterDeviceMode,
@@ -33,6 +34,8 @@ from src.core.enums import (
 )
 from src.core.exceptions import DomainError, RemnawaveError
 from src.core.logging import get_logger
+from src.core.money import Money
+from src.infrastructure.database.models.plan import Plan
 from src.infrastructure.database.models.router_device import RouterDevice
 from src.infrastructure.database.models.user import User
 from src.infrastructure.database.uow import UnitOfWork
@@ -521,15 +524,24 @@ async def find_customers(
 
 @router.get("/plans")
 async def list_router_plans(container: AppContainer = Depends(get_container)) -> dict[str, Any]:
+    """Prices as «Клиент оплатил на месте» books them: with the running sale / holiday."""
     async with container.uow() as uow:
         plans = await onboarding.router_plans(uow)
+        pct = await container.pricing.storewide_discount(uow)
+
+        def price(plan: Plan, days: int) -> int | None:
+            rub = onboarding.duration_rub(plan, days)
+            if rub is None:
+                return None
+            return Money(rub, Currency.RUB).apply_discount(pct).amount_minor
+
         items = [
             {
                 "id": p.id,
                 "name": p.name,
                 "device_limit": p.device_limit,
                 "durations": [
-                    {"days": d.days, "price_minor": onboarding.duration_rub(p, d.days)}
+                    {"days": d.days, "price_minor": price(p, d.days)}
                     for d in sorted(p.durations, key=lambda d: d.days)
                 ],
             }

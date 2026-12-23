@@ -412,7 +412,8 @@ async def refund_payment(
     """Refund a completed payment: via the provider API when it supports refunds,
     otherwise record-only (the admin sends the money manually). Optionally revokes
     the subscription the payment provisioned (panel-first disable)."""
-    from src.core.enums import SubscriptionStatus, TransactionStatus
+    from src.application.services.holiday import offers_from_snapshot
+    from src.core.enums import HolidayRewardType, SubscriptionStatus, TransactionStatus
     from src.core.money import Money
     from src.infrastructure.payments.crypto import decrypt_gateway_settings
 
@@ -475,6 +476,20 @@ async def refund_payment(
             # actually refunded anywhere.
             await uow.users.increment_balance(user, txn.amount_minor)
             refunded_via = "balance"
+        # the promo calendar's gift to the balance goes back together with the purchase
+        gift_minor = sum(
+            o.value
+            for o in offers_from_snapshot(txn.pricing, key="holidays_granted")
+            if o.reward_type is HolidayRewardType.BALANCE
+        )
+        if (
+            gift_minor
+            and user is not None
+            and not await uow.users.debit_balance_guarded(user, gift_minor)
+        ):
+            warnings.append(
+                f"подарок {gift_minor / 100:g} ₽ по акции уже потрачен — с баланса не списан"
+            )
 
         revoked = False
         disable_retry_sub_id: int | None = None

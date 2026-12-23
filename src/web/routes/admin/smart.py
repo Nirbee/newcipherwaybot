@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
+from src.application.services.holiday import (
+    DEFAULT_TEXTS,
+    MAX_DURATION_DAYS,
+    MAX_REWARD,
+    message_text,
+    msk_date,
+    paid_count,
+    window_start,
+)
 from src.core.constants import MAX_DISCOUNT_PERCENT
-from src.core.enums import HolidayRewardType
+from src.core.enums import Currency, HolidayRewardType, PlanCategory
 from src.infrastructure.database.models.holiday import Holiday
 from src.infrastructure.database.models.winback_step import WinbackStep
 from src.infrastructure.di import AppContainer
@@ -197,7 +207,19 @@ async def delete_winback(
     return OkOut()
 
 
-def _holiday_row(h: Holiday) -> dict[str, Any]:
+def _holiday_row(h: Holiday, paid: dict[tuple[int, int], int]) -> dict[str, Any]:
+    today = msk_date()
+    live_since = window_start(h, today)
+    # the window the texts are about: the one that is on, else the next one
+    start = live_since
+    for year in range(today.year, today.year + 9):  # 9 years always hold a 29 February
+        if start is not None:
+            break
+        try:
+            candidate = dt.date(year, h.month, h.day)
+        except ValueError:
+            continue
+        start = candidate if candidate >= today else None
     return {
         "id": h.id,
         "date": f"{h.day:02d}.{h.month:02d}",
@@ -206,7 +228,16 @@ def _holiday_row(h: Holiday) -> dict[str, Any]:
         "reward_type": h.reward_type.value,
         "value": h.value,
         "send_time": h.send_time,
-        "results": h.results,
+        "duration_days": h.duration_days,
+        "text": h.text,
+        "default_text": DEFAULT_TEXTS[h.reward_type],
+        "preview": message_text(h, start or today),
+        "live": h.enabled and h.value > 0 and live_since is not None,
+        "results": {
+            year: {"sent": (h.results.get(year) or {}).get("sent", 0), "conv": conv}
+            for year in sorted({*h.results, *(str(y) for i, y in paid if i == h.id)})
+            for conv in (paid.get((h.id, int(year)), 0),)
+        },
     }
 
 
@@ -219,7 +250,8 @@ async def list_holidays(container: AppContainer = Depends(get_container)) -> dic
                 await uow.holidays.add(Holiday(month=month, day=day, name=name))
             await uow.commit()
             rows = list(await uow.holidays.ordered())
-    return {"items": [_holiday_row(h) for h in rows]}
+        paid = await paid_count(uow)
+    return {"items": [_holiday_row(h, paid) for h in rows]}
 
 
 class HolidayPatch(BaseModel):
@@ -227,6 +259,8 @@ class HolidayPatch(BaseModel):
     reward_type: HolidayRewardType | None = None
     value: int | None = Field(None, ge=0)
     send_time: str | None = Field(None, max_length=5)
+    duration_days: int | None = Field(None, ge=1, le=MAX_DURATION_DAYS)
+    text: str | None = Field(None, max_length=1000)  # empty / null -> the default text
 
     @field_validator("send_time")
     @classmethod
@@ -243,13 +277,39 @@ async def patch_holiday(
     identity: AdminIdentity = Depends(require_admin),
     container: AppContainer = Depends(get_container),
 ) -> OkOut:
-    data = body.model_dump(exclude_unset=True)
+    data = {
+        k: v for k, v in body.model_dump(exclude_unset=True).items() if v is not None or k == "text"
+    }
+    if "text" in data:
+        data["text"] = (data["text"] or "").strip() or None
     async with container.uow() as uow:
         h = await uow.holidays.get(holiday_id)
         if h is None:
             raise HTTPException(404, "holiday not found")
         for k, v in data.items():
             setattr(h, k, v)
+        limit = MAX_REWARD[h.reward_type]
+        if h.value > limit:
+            shown = f"{limit // 100} ₽" if h.reward_type is HolidayRewardType.BALANCE else limit
+            raise HTTPException(400, f"слишком большой подарок — максимум {shown}")
+        if h.enabled and h.value <= 0:
+            raise HTTPException(400, "сначала укажите размер подарка, потом включайте акцию")
+        if h.enabled and h.reward_type is HolidayRewardType.BALANCE:
+            # a gift as big as the purchase = free VPN for every new account
+            prices = [
+                price.price_minor
+                for plan in await uow.plans.list_with_durations()
+                if plan.is_active and plan.category is not PlanCategory.PREMIUM
+                for duration in plan.durations
+                for price in duration.prices
+                if price.currency is Currency.RUB and price.price_minor > 0
+            ]
+            if prices and h.value >= min(prices):
+                raise HTTPException(
+                    400,
+                    "подарок на баланс должен быть меньше самой дешёвой покупки — "
+                    f"{min(prices) / 100:g} ₽",
+                )
         await audit(
             uow,
             identity,

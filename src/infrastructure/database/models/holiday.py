@@ -1,7 +1,9 @@
 """Holiday — one row of the promo calendar (admin screen 08, «Календарь акций»).
 
-On the holiday date the scheduler broadcasts a promo; reward type/value are set by the
-admin. ``results`` accumulates per-year outcomes ({"2026": {"sent": N, "conv": M}}).
+On the holiday date the scheduler broadcasts a promo, and for ``duration_days`` days from that
+date every purchase gets the reward (application/services/holiday.py). ``results`` keeps how many
+people got the announcement each year ({"2026": {"sent": N}}); paid purchases are counted from
+the transactions.
 Seeded with the RF holiday set; admins can toggle each row.
 """
 
@@ -30,4 +32,8 @@ class Holiday(IntPk, TimestampMixin, Base):
     # Discount % / bonus days / balance minor-units — meaning depends on reward_type.
     value: Mapped[int] = mapped_column(default=0)
     send_time: Mapped[str] = mapped_column(String(5), default="10:00")  # HH:MM, MSK
+    # Calendar days the offer is on, counted from the holiday's date (MSK).
+    duration_days: Mapped[int] = mapped_column(default=1, server_default="1")
+    # The owner's announcement ({name} {value} {until}); None -> the default for the type.
+    text: Mapped[str | None] = mapped_column(String(1000))
     results: Mapped[dict[str, Any]] = mapped_column(JsonB, default=dict)

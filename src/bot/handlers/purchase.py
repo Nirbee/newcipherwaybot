@@ -9,6 +9,7 @@ PaymentService.process (the same idempotent path webhooks use).
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import math
 from dataclasses import replace
 from html import escape as hesc
@@ -20,7 +21,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, LabeledPrice, Message, PreCheckoutQuery
 
-from src.application.dto.pricing import PurchaseRequest
+from src.application.dto.pricing import PriceQuote, PurchaseRequest
 from src.bot.banners import render_screen
 from src.bot.gate import ensure_channel
 from src.bot.keyboards import simple_keyboard
@@ -270,6 +271,7 @@ async def choose_payment(cb: CallbackQuery, container: AppContainer, db_user: Us
     bonus = quote.components.get("change_bonus_days", 0)
     if bonus > 0:
         discount += f"\n+{bonus} дн. от остатка текущего тарифа"
+    discount += _gift_line(quote)
     await render_screen(
         cb,
         container,
@@ -279,6 +281,14 @@ async def choose_payment(cb: CallbackQuery, container: AppContainer, db_user: Us
         simple_keyboard(rows),
     )
     await cb.answer()
+
+
+def _gift_line(quote: PriceQuote) -> str:
+    """What the promo calendar adds to this purchase, for the payment screen."""
+    line = f"\n🎁 +{quote.gift_days} дн. в подарок" if quote.gift_days else ""
+    if quote.gift_balance_minor:
+        line += f"\n🎁 +{fmt_money(quote.gift_balance_minor)} на баланс в подарок"
+    return line
 
 
 def _purchase_request(plan_id: int, days: int, user: User) -> PurchaseRequest:
@@ -500,6 +510,7 @@ async def constructor_payment(cb: CallbackQuery, container: AppContainer, db_use
     bonus = quote.components.get("change_bonus_days", 0)
     if bonus > 0:
         discount += f"\n+{bonus} дн. от остатка текущего тарифа"
+    discount += _gift_line(quote)
     summary = f"{_period_label(req.duration_days)} · " + (f"{traffic_gb} ГБ" if traffic_gb else "∞")
     await render_screen(
         cb,
@@ -1301,6 +1312,9 @@ async def check_payment(cb: CallbackQuery, container: AppContainer, db_user: Use
 # --- Telegram Stars settlement -------------------------------------------------
 
 
+_PROMO_INVOICE_TTL = dt.timedelta(days=1)
+
+
 @router.pre_checkout_query()
 async def pre_checkout(query: PreCheckoutQuery, container: AppContainer) -> None:
     """Last gate before Telegram charges the stars: refuse invoices whose transaction is
@@ -1323,6 +1337,12 @@ async def pre_checkout(query: PreCheckoutQuery, container: AppContainer) -> None
             ok=False,
             error_message="Этот счёт уже обработан. Если оплата не зачислена — напиши в поддержку.",
         )
+        return
+    # Stars invoices never expire: without this a promo price could be stocked up on and paid
+    # for months after the promo.
+    promo = (txn.pricing or {}).get("holidays") or (txn.pricing or {}).get("sale_campaign_id")
+    if promo and dt.datetime.now(dt.UTC) - txn.created_at > _PROMO_INVOICE_TTL:
+        await query.answer(ok=False, error_message="Акция в счёте устарела — открой оплату заново.")
         return
     await query.answer(ok=True)
 

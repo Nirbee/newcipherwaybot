@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from src.core.enums import Currency, PurchaseType
+from src.core.enums import Currency, HolidayRewardType, PurchaseType
 from src.core.money import Money
+
+if TYPE_CHECKING:
+    from src.application.services.holiday import HolidayOffer
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +47,17 @@ class PriceQuote:
     final: Money
     components: dict[str, int] = field(default_factory=dict)  # component -> minor units
     sale_campaign_id: int | None = None  # limited-quota sale applied (consumed at fulfilment)
+    # Promo-calendar offers this purchase gets (frozen on the transaction, given at fulfilment).
+    holidays: tuple[HolidayOffer, ...] = ()
+
+    @property
+    def gift_days(self) -> int:
+        """Days the promo calendar adds on top of the paid period."""
+        return sum(o.value for o in self.holidays if o.reward_type is HolidayRewardType.DAYS)
+
+    @property
+    def gift_balance_minor(self) -> int:
+        return sum(o.value for o in self.holidays if o.reward_type is HolidayRewardType.BALANCE)
 
     @property
     def is_free(self) -> bool:

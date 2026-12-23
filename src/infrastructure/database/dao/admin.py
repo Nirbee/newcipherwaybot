@@ -136,6 +136,10 @@ class HolidayDAO(BaseDAO[Holiday]):
         result = await self.session.scalars(select(Holiday).order_by(Holiday.month, Holiday.day))
         return result.all()
 
+    async def enabled(self) -> Sequence[Holiday]:
+        result = await self.session.scalars(select(Holiday).where(Holiday.enabled.is_(True)))
+        return result.all()
+
 
 class WinbackStepDAO(BaseDAO[WinbackStep]):
     model = WinbackStep

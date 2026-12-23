@@ -16,6 +16,7 @@ import respx
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from src.application.services.holiday import msk_date
 from src.application.services.payment import PaymentService
 from src.application.services.pricing import PricingService
 from src.application.services.purchase import PurchaseService
@@ -24,11 +25,13 @@ from src.application.services.remnawave import RemnawaveService
 from src.application.services.subscription import SubscriptionService
 from src.core.enums import (
     Currency,
+    HolidayRewardType,
     PaymentGatewayType,
     SubscriptionStatus,
     TransactionStatus,
     TransactionType,
 )
+from src.infrastructure.database.models.holiday import Holiday
 from src.infrastructure.database.models.payment_gateway import PaymentGateway
 from src.infrastructure.database.models.subscription import Subscription
 from src.infrastructure.database.uow import UnitOfWork
@@ -268,6 +271,37 @@ async def test_balance_still_first_no_card_charge(session_factory: async_session
         assert sub is not None
         user = await uow.users.get(sub.user_id)
         assert user is not None and user.balance_minor == 50000 - 19900
+
+
+async def test_balance_autopay_gets_the_holiday_offer(session_factory: async_sessionmaker) -> None:
+    container = make_container(session_factory)
+    uow = UnitOfWork(session_factory)
+    sub_id = await _seed(container, uow, balance_minor=50000)
+    day = msk_date()
+    async with uow:
+        sub = await uow.subscriptions.get(sub_id)
+        assert sub is not None and sub.expire_at is not None
+        before = sub.expire_at
+        await uow.holidays.add(
+            Holiday(
+                month=day.month,
+                day=day.day,
+                name="Праздник",
+                enabled=True,
+                reward_type=HolidayRewardType.DAYS,
+                value=10,
+                results={},
+            )
+        )
+        await uow.commit()
+
+    assert await _autopay_one(container, sub_id, _FAR_HORIZON) is True
+    assert await _autopay_one(container, sub_id, _FAR_HORIZON) is True
+    async with uow:
+        sub = await uow.subscriptions.get(sub_id)
+        assert sub is not None and sub.expire_at is not None
+        # two renewals, the gift only once
+        assert round((sub.expire_at - before).total_seconds() / 86400) == 30 + 10 + 30
 
 
 async def test_store_saved_method_persists_on_user(session_factory: async_sessionmaker) -> None:

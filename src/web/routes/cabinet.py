@@ -294,7 +294,8 @@ async def _plan_items(
 ) -> list[dict[str, Any]]:
     """Catalogue. With a ``user`` the per-duration price is the QUOTED final (personal + promo +
     sale, cap 100%) so the browse price equals the charge (#4); ``base_price_minor`` keeps the
-    list price for a strikethrough. Without a user (public/guest) it returns base prices only.
+    list price for a strikethrough. Without a user (public/guest) only the storewide discount
+    (sale / promo calendar) is applied — what a guest checkout charges.
     ``subscription_id`` prices (and marks ``is_current``) against that subscription of the
     user instead of the current one — see ``resolve_purchase_type``. ``category`` keeps only
     the plans of that storefront bucket (the Windows app: a router sub sees router plans only).
@@ -308,6 +309,7 @@ async def _plan_items(
             if _storefront_plan(p) and (category is None or p.category is category)
         ]
         stars_rate = int(await container.bot_config.value(uow, "STARS_RATE_RUB"))
+        public_pct = await container.pricing.storewide_discount(uow) if user is None else 0
         current_plan_id: int | None = None
         cur_id = subscription_id or (user.current_subscription_id if user is not None else None)
         if user is not None and cur_id:
@@ -325,7 +327,7 @@ async def _plan_items(
                 rub = next((pr.price_minor for pr in d.prices if pr.currency is Currency.RUB), None)
                 if rub is None:
                     continue
-                final = rub
+                final = Money(rub, Currency.RUB).apply_discount(public_pct).amount_minor
                 if user is not None:
                     req = PurchaseRequest(
                         user_id=user.id,

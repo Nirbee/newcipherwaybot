@@ -1,7 +1,8 @@
 """PricingService — computes the final price with discount stacking (docs/context/04).
 
 Order: base plan price (+ squad add-ons) -> effective promo-group % + period % -> personal +
-one-shot purchase discount -> cap at 100%. A zero/100%-off result is a free purchase.
+one-shot purchase discount + sale -> cap at 100%. A promo-calendar discount is not added to
+them: the bigger of the two is applied. A zero/100%-off result is a free purchase.
 """
 
 from __future__ import annotations
@@ -12,8 +13,9 @@ from typing import TYPE_CHECKING
 from sqlalchemy import select
 
 from src.application.dto.pricing import PriceQuote, PurchaseRequest
+from src.application.services.holiday import HolidayOffer, active_offers, not_used_yet
 from src.core.constants import MAX_DISCOUNT_PERCENT
-from src.core.enums import Currency, PlanCategory, PurchaseType
+from src.core.enums import Currency, HolidayRewardType, PlanCategory, PurchaseType
 from src.core.exceptions import PurchaseError
 from src.core.money import Money
 from src.infrastructure.database.models.plan import Plan, PlanDuration, PlanPrice
@@ -53,6 +55,14 @@ class PricingService:
         sale_pct, sale_id = await self._sale_discount(uow)
 
         discount_pct = min(MAX_DISCOUNT_PERCENT, promo_pct + personal + purchase + sale_pct)
+        offers = await not_used_yet(uow, req.user_id, await active_offers(uow))
+        holiday_pct = self._holiday_discount(offers)
+        if holiday_pct > 0 and holiday_pct >= discount_pct:
+            # The holiday replaces the customer's own discounts and the sale, so neither the
+            # one-shot discount nor the sale's quota is spent on this purchase.
+            discount_pct, sale_pct = holiday_pct, 0
+        else:
+            offers = [o for o in offers if o.reward_type is not HolidayRewardType.DISCOUNT]
         final = base_total.apply_discount(discount_pct)
 
         if req.purchase_type is PurchaseType.CHANGE and req.subscription_id is not None:
@@ -71,7 +81,21 @@ class PricingService:
             final=final,
             components=components,
             sale_campaign_id=sale_id if sale_pct > 0 else None,
+            # nothing was paid -> nothing to give a present for
+            holidays=() if final.is_zero else tuple(offers),
         )
+
+    @staticmethod
+    def _holiday_discount(offers: list[HolidayOffer]) -> int:
+        return max(
+            (o.value for o in offers if o.reward_type is HolidayRewardType.DISCOUNT), default=0
+        )
+
+    async def storewide_discount(self, uow: UnitOfWork) -> int:
+        """The discount a customer without an account gets (site, guest checkout): the sale or
+        the promo calendar, whichever is bigger."""
+        sale_pct, _ = await self._sale_discount(uow)
+        return max(sale_pct, self._holiday_discount(await active_offers(uow)))
 
     async def _premium_quote(
         self, uow: UnitOfWork, plan: Plan, req: PurchaseRequest
