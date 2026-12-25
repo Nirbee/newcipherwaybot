@@ -1211,7 +1211,7 @@ async def test_new_agent_goes_only_to_the_rollout_list(
         return res.headers["X-Agent-Version"]
 
     # Nothing listed: nobody is offered the new agent.
-    assert await advertised(first_id, first) == "7"
+    assert await advertised(first_id, first) == "8"
     put = await http.put(
         "/api/admin/routers/config/agent-rollout",
         headers=admin,
@@ -1219,9 +1219,19 @@ async def test_new_agent_goes_only_to_the_rollout_list(
     )
     assert put.status_code == 200
     got = (await http.get("/api/admin/routers/config/agent-rollout", headers=admin)).json()
-    assert got == {"all": False, "device_ids": [first_id]}
+    assert got == {"all": False, "device_ids": [first_id], "version": current}
     assert await advertised(first_id, first) == current
-    assert await advertised(second_id, second) == "7"
+    assert await advertised(second_id, second) == "8"
+
+    # Outside the list a router hears the version it runs: nothing to download, nothing logged.
+    for old in ("7", "8"):
+        container.redis.store.pop(f"agent:hb:{second_id}", None)
+        await http.post(
+            "/api/agent/heartbeat",
+            headers={"Authorization": f"Bearer {second}"},
+            json={"diagnostics": {"agent_version": old}},
+        )
+        assert await advertised(second_id, second) == old
 
     # A router that already runs it is never told to go back.
     await http.put(
@@ -1497,3 +1507,261 @@ async def test_panel_split_switch_and_template_edit_reach_the_light_check(
     off = await _fetch(http, container, device_id, token)
     assert off.headers["X-Config-Rev"] == rev
     assert off.headers["ETag"] == before.headers["ETag"]
+
+
+# --- «Устройства без VPN» (agent v9) ------------------------------------------------------
+# Placeholder MACs/addresses only.
+
+_TV = "02:00:00:00:00:01"
+_PC = "00:16:3e:00:00:02"
+
+
+async def _heartbeat(
+    http: httpx.AsyncClient,
+    container: ApiTestContainer,
+    device_id: int,
+    token: str,
+    *,
+    version: str = "9",
+    lan: object = None,
+) -> None:
+    container.redis.store.pop(f"agent:hb:{device_id}", None)
+    body: dict[str, object] = {"diagnostics": {"agent_version": version}}
+    if lan is not None:
+        body["lan_devices"] = lan
+    res = await http.post(
+        "/api/agent/heartbeat", headers={"Authorization": f"Bearer {token}"}, json=body
+    )
+    assert res.status_code == 204
+
+
+def _lan(*items: tuple[str, str, bool, str]) -> dict:
+    return {
+        "source": "ndmc",
+        "router_ips": ["192.168.1.1"],
+        "items": [{"mac": m, "ip": ip, "active": a, "name": n} for m, ip, a, n in items],
+    }
+
+
+def _source_rules(cfg: dict) -> list[dict]:
+    return [r for r in cfg["routing"]["rules"] if "source" in r]
+
+
+async def test_device_list_is_asked_for_and_kept_only_on_request(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    device_id, token = await _create_device(http, container, telegram_id=80, host_uuids=["host-a"])
+    await _heartbeat(http, container, device_id, token)
+
+    # Nobody asked: the header says «0», and a list sent anyway is not kept.
+    res = await _fetch(http, container, device_id, token)
+    assert res.headers["X-Lan-Scan"] == "0"
+    await _heartbeat(http, container, device_id, token, lan=_lan((_TV, "192.168.1.20", True, "TV")))
+    assert f"agent:lan:{device_id}" not in container.redis.store
+
+    # The customer opened the block: the next /config (200 or 304) asks for the list.
+    from src.web.routes.agent import request_lan_scan
+
+    await request_lan_scan(container, device_id)  # type: ignore[arg-type]
+    again = await _fetch(http, container, device_id, token)
+    assert again.headers["X-Lan-Scan"] == "1"
+    container.redis.store.pop(f"agent:cfg:{device_id}", None)
+    cached = await http.get(
+        "/api/agent/config",
+        headers={"Authorization": f"Bearer {token}", "If-None-Match": again.headers["ETag"]},
+    )
+    assert cached.status_code == 304 and cached.headers["X-Lan-Scan"] == "1"
+
+    await _heartbeat(
+        http,
+        container,
+        device_id,
+        token,
+        lan=_lan(
+            (_TV, "192.168.1.20", True, "TV"),
+            ("not-a-mac", "192.168.1.21", True, "x"),
+            (_PC, "8.8.8.8", True, "<script>"),
+            ("00:16:3e:00:00:05", "192.168.1.1", False, "router itself"),
+        ),
+    )
+    stored = json.loads(container.redis.store[f"agent:lan:{device_id}"])
+    assert [i["mac"] for i in stored["items"]] == [_TV, _PC, "00:16:3e:00:00:05"]
+    assert [i["ip"] for i in stored["items"]] == ["192.168.1.20", None, None]
+    # Nothing picked yet: the config is the same as before.
+    assert _source_rules((await _fetch(http, container, device_id, token)).json()) == []
+
+
+async def test_picked_device_goes_direct_and_follows_its_address(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    device_id, token = await _create_device(http, container, telegram_id=81, host_uuids=["host-a"])
+    await _heartbeat(http, container, device_id, token)
+    before = await _fetch(http, container, device_id, token)
+    await _set_device(
+        container,
+        device_id,
+        lan_bypass=[{"mac": _TV, "name": "TV", "ip": "192.168.1.20"}],
+    )
+    picked = await _fetch(http, container, device_id, token)
+    assert picked.headers["X-Lan-Scan"] == "1"  # picked devices: always followed
+    assert picked.headers["X-Config-Rev"] != before.headers["X-Config-Rev"]
+    rules = picked.json()["routing"]["rules"]
+    first_client = next(i for i, r in enumerate(rules) if "inboundTag" not in r)
+    assert rules[first_client] == {
+        "type": "field",
+        "source": ["192.168.1.20"],
+        "outboundTag": "direct",
+    }
+    rev = picked.headers["X-Config-Rev"]
+    etag = picked.headers["ETag"]
+
+    # Other devices come and go: same revision, same config — no restart.
+    await _heartbeat(
+        http,
+        container,
+        device_id,
+        token,
+        lan=_lan((_TV, "192.168.1.20", True, "TV"), (_PC, "192.168.1.30", True, "PC")),
+    )
+    same = await _fetch(http, container, device_id, token)
+    assert same.headers["X-Config-Rev"] == rev and same.headers["ETag"] == etag
+
+    # The TV is off (not in the list): its last address stays.
+    await _heartbeat(http, container, device_id, token, lan=_lan((_PC, "192.168.1.30", True, "PC")))
+    assert (await _fetch(http, container, device_id, token)).headers["X-Config-Rev"] == rev
+
+    # DHCP gives the TV another address: new revision, the rule follows (the light check sees it).
+    await _heartbeat(http, container, device_id, token, lan=_lan((_TV, "192.168.1.25", True, "TV")))
+    container.redis.store.pop(f"agent:rev:{device_id}", None)
+    light = await http.get(
+        "/api/agent/rev", headers={"Authorization": f"Bearer {token}", "If-None-Match": f'"{rev}"'}
+    )
+    assert light.status_code == 200
+    moved = await _fetch(http, container, device_id, token)
+    assert _source_rules(moved.json())[0]["source"] == ["192.168.1.25"]
+
+    # Its old address now belongs to an unpicked device: the rule goes, that device keeps VPN.
+    await _heartbeat(http, container, device_id, token, lan=_lan((_PC, "192.168.1.25", True, "PC")))
+    assert _source_rules((await _fetch(http, container, device_id, token)).json()) == []
+
+    # «Напрямую» on: everything is direct, no extra rule.
+    await _set_device(container, device_id, direct_forever=True)
+    await _heartbeat(http, container, device_id, token, lan=_lan((_TV, "192.168.1.25", True, "TV")))
+    direct = (await _fetch(http, container, device_id, token)).json()
+    assert [r for r in direct["routing"]["rules"] if "inboundTag" not in r] == [
+        {"type": "field", "network": "tcp,udp", "outboundTag": "direct"}
+    ]
+
+
+async def test_old_agents_see_no_change(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    device_id, token = await _create_device(http, container, telegram_id=82, host_uuids=["host-a"])
+    await _heartbeat(http, container, device_id, token, version="8")
+    cfg = await _fetch(http, container, device_id, token)
+    assert cfg.status_code == 200 and _source_rules(cfg.json()) == []
+    admin = await _login(http)
+    detail = (await http.get(f"/api/admin/routers/{device_id}", headers=admin)).json()
+    assert detail["lan"]["supported"] is False and detail["lan"]["items"] == []
+    res = await http.put(f"/api/admin/routers/{device_id}/lan", headers=admin, json={"macs": [_TV]})
+    assert res.status_code == 409
+
+
+async def test_admin_sees_the_list_and_changes_the_choice_with_audit(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    device_id, token = await _create_device(http, container, telegram_id=83, host_uuids=["host-a"])
+    await _heartbeat(http, container, device_id, token)
+    from src.web.routes.agent import request_lan_scan
+
+    await request_lan_scan(container, device_id)  # type: ignore[arg-type]
+    await _heartbeat(
+        http,
+        container,
+        device_id,
+        token,
+        lan=_lan((_TV, "192.168.1.20", True, "TV"), (_PC, "192.168.1.30", False, "PC")),
+    )
+    admin = await _login(http)
+    url = f"/api/admin/routers/{device_id}/lan"
+    assert (await http.put(url, headers=admin, json={"macs": ["zz"]})).status_code == 400
+    unknown = await http.put(url, headers=admin, json={"macs": ["00:16:3e:00:00:77"]})
+    assert unknown.status_code == 400
+    assert (await http.put(url, headers=admin, json={"macs": [_TV.upper()]})).status_code == 200
+    detail = (await http.get(f"/api/admin/routers/{device_id}", headers=admin)).json()
+    lan = detail["lan"]
+    assert lan["source"] == "ndmc" and lan["scan_wanted"] is True
+    assert [(i["mac"], i["selected"], i["random_mac"]) for i in lan["items"]] == [
+        (_TV, True, True),
+        (_PC, False, False),
+    ]
+    async with container.uow() as uow:
+        from sqlalchemy import select
+
+        from src.infrastructure.database.models.audit_log import AuditLog
+
+        actions = (await uow.session.scalars(select(AuditLog.action))).all()
+    assert "routers.lan_bypass" in actions
+
+
+async def test_whole_list_is_kept_only_while_the_block_is_open(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    """With a device picked the router reports every 5 minutes; that follows the picked device,
+    but the list of the whole home isn't kept unless the customer is looking."""
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    device_id, token = await _create_device(http, container, telegram_id=84, host_uuids=["host-a"])
+    await _set_device(
+        container, device_id, lan_bypass=[{"mac": _TV, "name": "TV", "ip": "192.168.1.20"}]
+    )
+    lan = _lan((_TV, "192.168.1.21", True, "TV"), (_PC, "192.168.1.30", True, "PC"))
+    await _heartbeat(http, container, device_id, token, lan=lan)
+    assert f"agent:lan:{device_id}" not in container.redis.store
+    cfg = (await _fetch(http, container, device_id, token)).json()
+    assert _source_rules(cfg)[0]["source"] == ["192.168.1.21"]
+
+    # Revoked: the choice and the list go at once.
+    from src.web.routes.agent import request_lan_scan
+
+    await request_lan_scan(container, device_id)  # type: ignore[arg-type]
+    await _heartbeat(http, container, device_id, token, lan=lan)
+    assert f"agent:lan:{device_id}" in container.redis.store
+    admin = await _login(http)
+    res = await http.post(f"/api/admin/routers/{device_id}/revoke", headers=admin)
+    assert res.status_code == 200
+    assert not {k for k in container.redis.store if k.startswith("agent:lan")}
+    detail = (await http.get(f"/api/admin/routers/{device_id}", headers=admin)).json()
+    assert detail["lan"]["items"] == []
+
+
+async def test_broken_device_list_does_not_break_the_heartbeat(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    container.remnawave_client.hosts = [_host("host-a")]
+    device_id, token = await _create_device(http, container, telegram_id=85, host_uuids=["host-a"])
+    await _set_device(
+        container, device_id, lan_bypass=[{"mac": _TV, "name": "TV", "ip": "192.168.1.20"}]
+    )
+    for bad in (5, "x", [], {"items": 5}, {"items": [1, None], "router_ips": 7}):
+        await _heartbeat(http, container, device_id, token, lan=bad)
+    cfg = (await _fetch(http, container, device_id, token)).json()
+    assert _source_rules(cfg)[0]["source"] == ["192.168.1.20"]
+
+
+def test_masked_list_has_no_names_or_full_macs() -> None:
+    from src.web.routes.agent import mask_lan
+
+    item = {"mac": _PC, "name": "Phone", "ip": "192.168.1.30", "selected": True}
+    masked = mask_lan({"supported": True, "items": [item]})
+    assert masked["items"][0]["name"] == "***"
+    assert _PC not in str(masked) and masked["items"][0]["mac"].endswith(_PC[-5:])

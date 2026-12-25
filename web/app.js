@@ -581,6 +581,15 @@ const RT_TEXTS = {
     noSub: "Подписка закончилась — продлите её, чтобы управлять роутером.",
     forced: "Локацию этого роутера задаёт администратор.",
     noLocs: "Список локаций пока недоступен.", tooOften: "Слишком часто — попробуйте позже",
+    lan: "Устройства без VPN", lanOpen: "Выбрать устройства", lanCount: (n) => `без VPN: ${n}`,
+    lanHint: "Телевизор со стримингами (Okko, Кион, Wink) или игровой ПК — отметьте, и он будет работать без VPN. Сайты, которые без VPN не открываются (например, YouTube), на нём тоже не откроются. Остальные устройства — через VPN.",
+    lanOld: "Функция появится, когда программа на роутере обновится. Обновление приходит само — делать ничего не нужно.",
+    lanWait: "Роутер собирает список устройств — это займёт до 5 минут.",
+    lanEmpty: "Роутер не нашёл устройств. Проверьте, что они подключены, и откройте список позже.",
+    lanNoName: "Без имени", lanOnline: "в сети", lanOffline: "не в сети",
+    lanRandom: "Телефон со случайным адресом: если он сменит адрес, отметьте его заново.",
+    lanIpv6: "В домашней сети включён IPv6: часть трафика отмеченных устройств может идти через VPN. Если стриминг не работает, отключите IPv6 в настройках интернет-подключения роутера — это подействует на весь дом.",
+    lanWarn: "Сохранение на несколько секунд оборвёт интернет дома.", lanSave: "Сохранить", lanSaved: "Сохранено",
   },
   en: {
     title: "My router", on: "online", off: "offline", vpn: "VPN", direct: "Direct",
@@ -595,10 +604,19 @@ const RT_TEXTS = {
     noSub: "Your subscription has ended — renew it to manage the router.",
     forced: "The location of this router is set by the administrator.",
     noLocs: "The location list is unavailable right now.", tooOften: "Too many changes — try again later",
+    lan: "Devices without VPN", lanOpen: "Choose devices", lanCount: (n) => `without VPN: ${n}`,
+    lanHint: "A TV with streaming apps or a gaming PC — tick it and it works without VPN. Sites blocked without VPN won't open on it. All other devices stay on VPN.",
+    lanOld: "This appears once the router's software updates. The update comes by itself — nothing to do.",
+    lanWait: "The router is collecting its device list — this takes up to 5 minutes.",
+    lanEmpty: "The router found no devices. Check they are connected and open the list later.",
+    lanNoName: "No name", lanOnline: "online", lanOffline: "offline",
+    lanRandom: "A phone with a random address: if it changes the address, tick it again.",
+    lanIpv6: "IPv6 is on in your home network: part of the ticked devices' traffic may still go via VPN. If streaming fails, turn IPv6 off in the router's internet connection settings — it applies to the whole home.",
+    lanWarn: "Saving drops the home internet for a few seconds.", lanSave: "Save", lanSaved: "Saved",
   },
 };
 let RT = RT_TEXTS.ru;
-const rt = { items: [], dur: "1h", pick: null, poll: null, pollUntil: 0, holder: null };
+const rt = { items: [], dur: "1h", pick: null, poll: null, pollUntil: 0, holder: null, lan: {} };
 
 function rtClock(iso) {
   return new Date(iso).toLocaleTimeString(RT === RT_TEXTS.ru ? "ru-RU" : "en-GB", { hour: "2-digit", minute: "2-digit" });
@@ -674,6 +692,77 @@ function rtLocations(r) {
   }
   return box;
 }
+// «Устройства без VPN»: opening the block asks the router for its device list (up to 5 min);
+// the ticks are sent together on «Сохранить» — every save restarts the router's VPN once.
+async function rtLanLoad(r) {
+  const st = rt.lan[r.id];
+  if (!st) return;
+  try {
+    const d = await api("GET", `${C}/routers/${r.id}/lan`, null, true);
+    const first = !st.data;
+    st.data = d;
+    if (first) st.draft = new Set((d.items || []).filter((i) => i.selected).map((i) => i.mac));
+    rtDraw();
+  } catch (e) { toast(rtError(e)); }
+}
+function rtLanOpen(r) {
+  const st = (rt.lan[r.id] = { data: null, draft: new Set(), until: Date.now() + 6 * 60 * 1000 });
+  rtLanLoad(r);
+  st.timer = setInterval(() => {
+    const cur = rt.lan[r.id];
+    if (!cur || cur !== st || Date.now() > st.until) { clearInterval(st.timer); return; }
+    if (!document.hidden) rtLanLoad(r);
+  }, 15000);
+  rtDraw();
+}
+async function rtLanSave(r) {
+  const st = rt.lan[r.id];
+  try {
+    await api("PUT", `${C}/routers/${r.id}/lan`, { macs: [...st.draft] }, true);
+    toast(RT.lanSaved);
+    st.data = null;
+    await rtLanLoad(r);
+    r.applied = false;
+    rtPollStart();
+  } catch (e) { toast(rtError(e)); }
+}
+function rtLan(r) {
+  const info = r.lan || { supported: false, selected: 0 };
+  const box = el("div", { style: "margin-top:14px" }, [
+    el("div", { class: "li" }, [el("div", { class: "cap" }, RT.lan), info.selected ? el("span", { class: "muted" }, RT.lanCount(info.selected)) : null]),
+  ]);
+  if (!info.supported) { box.append(el("div", { class: "hint" }, RT.lanOld)); return box; }
+  const st = rt.lan[r.id];
+  box.append(el("div", { class: "hint" }, RT.lanHint));
+  if (!st) {
+    box.append(el("button", { class: "btn ghost", disabled: r.can_manage ? null : "", onclick: () => rtLanOpen(r) }, RT.lanOpen));
+    return box;
+  }
+  const d = st.data;
+  if (!d) return box;
+  const items = d.items || [];
+  if (!items.length) box.append(el("div", { class: "hint" }, d.listed_at ? RT.lanEmpty : RT.lanWait));
+  items.forEach((i) => {
+    const on = st.draft.has(i.mac);
+    const meta = [i.ip, i.online ? RT.lanOnline : RT.lanOffline].filter(Boolean).join(" · ");
+    box.append(el("label", { class: `plan rt-loc${on ? " on" : ""}`, style: "display:flex;gap:10px;align-items:center;cursor:pointer" }, [
+      el("input", { type: "checkbox", checked: on ? "" : null, onchange: (e) => { if (e.target.checked) st.draft.add(i.mac); else st.draft.delete(i.mac); rtDraw(); } }),
+      el("span", { style: "flex:1;min-width:0" }, [
+        el("span", { class: "name" }, i.name || `${RT.lanNoName} (${i.mac.slice(-5)})`),
+        el("div", { class: "muted", style: "font-size:12px" }, meta),
+        i.random_mac ? el("div", { class: "muted", style: "font-size:12px" }, RT.lanRandom) : null,
+      ]),
+    ]));
+  });
+  if (d.ipv6) box.append(el("div", { class: "hint", style: "color:var(--warn)" }, RT.lanIpv6));
+  const saved = new Set(items.filter((i) => i.selected).map((i) => i.mac));
+  const changed = saved.size !== st.draft.size || [...st.draft].some((m) => !saved.has(m));
+  if (changed) {
+    box.append(el("div", { class: "hint" }, RT.lanWarn));
+    box.append(el("button", { class: "btn primary", disabled: r.can_manage ? null : "", onclick: () => rtLanSave(r) }, RT.lanSave));
+  }
+  return box;
+}
 function rtCard(r) {
   const direct = r.vpn_mode === "direct";
   const locked = !r.can_manage;
@@ -698,6 +787,7 @@ function rtCard(r) {
   if (locked) card.append(el("div", { class: "hint", style: "color:var(--warn)" }, RT.noSub));
   if (r.can_choose_location) card.append(rtLocations(r));
   else card.append(el("div", { class: "hint", style: "margin-top:12px" }, RT.forced + (r.location && r.location.name ? ` ${RT.now}: ${r.location.name}` : "")));
+  card.append(rtLan(r));
   return card;
 }
 function rtDraw() {

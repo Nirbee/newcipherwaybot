@@ -55,7 +55,17 @@ window.__MOCK__ = {
         { id: "bbb", name: "Германия", ping_ms: 61, available: true, measured_at: new Date().toISOString() },
         { id: "ccc", name: "Финляндия", ping_ms: null, available: false, measured_at: new Date().toISOString() },
       ],
+      lan: { supported: true, selected: 1 },
     }],
+  },
+  // «Устройства без VPN» of that router, same shape as GET /api/cabinet/routers/{id}/lan.
+  "routers/1/lan": {
+    supported: true, applied: true, ipv6: false, listed_at: new Date().toISOString(),
+    items: [
+      { mac: "00:16:3e:00:00:01", name: "Телевизор", ip: "192.168.1.20", online: true, random_mac: false, selected: true },
+      { mac: "00:16:3e:00:00:02", name: "Игровой ПК", ip: "192.168.1.30", online: false, random_mac: false, selected: false },
+      { mac: "02:00:00:00:00:03", name: "", ip: "192.168.1.40", online: true, random_mac: true, selected: false },
+    ],
   },
   plans: {
     currency: "RUB",

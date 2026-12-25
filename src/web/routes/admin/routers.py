@@ -21,13 +21,14 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 
 from src.application.dto.pricing import PurchaseRequest
-from src.application.services import game_pulse
+from src.application.services import game_pulse, router_lan
 from src.application.services import router_onboarding as onboarding
 from src.application.services.router_config import is_router_location
 from src.core.enums import (
     Currency,
     PaymentGatewayType,
     PlanCategory,
+    Role,
     RouterDeviceMode,
     RouterDeviceStatus,
     TransactionStatus,
@@ -53,11 +54,19 @@ from src.web.routes.agent import (
     agent_rollout,
     autotune_note,
     config_info,
+    current_agent_version,
     current_install_code,
     device_is_direct,
     device_is_online,
     drop_install_code,
+    forget_lan,
     issue_install_code,
+    lan_report,
+    lan_scan_wanted,
+    lan_supported,
+    lan_view,
+    lock_device,
+    mask_lan,
     panel_split_rollout,
     pulse_device_ids,
     pulse_runs,
@@ -222,13 +231,13 @@ async def set_eligible_hosts(
     return OkOut()
 
 
-# --- staged agent rollout (agent v8) ----------------------------------------------------------
+# --- staged agent rollout ------------------------------------------------------------------
 
 
 @router.get("/config/agent-rollout")
 async def get_agent_rollout(container: AppContainer = Depends(get_container)) -> dict[str, Any]:
     everyone, ids = await agent_rollout(container)
-    return {"all": everyone, "device_ids": sorted(ids)}
+    return {"all": everyone, "device_ids": sorted(ids), "version": current_agent_version()}
 
 
 class AgentRolloutIn(BaseModel):
@@ -628,7 +637,9 @@ async def mark_paid(
 
 @router.get("/{device_id}")
 async def get_device(
-    device_id: int, container: AppContainer = Depends(get_container)
+    device_id: int,
+    identity: AdminIdentity = Depends(require_admin),
+    container: AppContainer = Depends(get_container),
 ) -> dict[str, Any]:
     async with container.uow() as uow:
         device = await uow.router_devices.get(device_id)
@@ -655,6 +666,15 @@ async def get_device(
     detail["install_report"] = device.install_report
     detail["diagnostics"] = device.diagnostics
     detail.update(await _games_and_restarts(container, device, detail["config_info"]))
+    report = await lan_report(container, device.id)
+    lan = lan_view(device, report)
+    if identity.api_key_id is not None or identity.role is Role.PREVIEW:
+        lan = mask_lan(lan)
+    detail["lan"] = {
+        **lan,
+        "source": (report or {}).get("source"),
+        "scan_wanted": await lan_scan_wanted(container, device),
+    }
     detail["subscription"] = summary
     detail["claim_url"] = (
         onboarding.claim_url(bot_username, device.claim_code)
@@ -766,6 +786,53 @@ async def set_device_pulse(
     return OkOut()
 
 
+class LanBypassIn(BaseModel):
+    macs: list[str] = Field(default_factory=list, max_length=router_lan.MAX_BYPASS)
+
+
+@router.put("/{device_id}/lan")
+async def set_device_lan(
+    device_id: int,
+    body: LanBypassIn,
+    identity: AdminIdentity = Depends(require_admin),
+    container: AppContainer = Depends(get_container),
+) -> OkOut:
+    """«Устройства без VPN» for the customer: the same choice as in the cabinet — devices of
+    the router's latest list (or already picked). The router takes it within a minute (v9)."""
+    macs: list[str] = []
+    for raw in body.macs:
+        mac = router_lan.normalize_mac(raw)
+        if mac is None:
+            raise HTTPException(400, "Неверный MAC-адрес")
+        macs.append(mac)
+    report = await lan_report(container, device_id)
+    async with container.uow() as uow:
+        device = await lock_device(uow, device_id)
+        if device is None:
+            raise HTTPException(404, "device not found")
+        if not lan_supported(device):
+            raise HTTPException(409, "Нужен агент v9")
+        current = router_lan.entries(device.lan_bypass)
+        known = {i["mac"] for i in (report or {}).get("items") or []}
+        known |= {e["mac"] for e in current}
+        if any(m not in known for m in macs):
+            raise HTTPException(400, "Устройства нет в последнем списке роутера")
+        selection = router_lan.select_bypass(macs, report, device.lan_bypass)
+        if {e["mac"] for e in selection} == {e["mac"] for e in current}:
+            return OkOut()
+        device.lan_bypass = selection or None
+        await audit(
+            uow,
+            identity,
+            "routers.lan_bypass",
+            f"router:{device.id}",
+            before=len(current),
+            after=len(selection),
+        )
+        await uow.commit()
+    return OkOut()
+
+
 @router.post("/{device_id}/rotate")
 async def rotate_token(
     device_id: int,
@@ -802,9 +869,11 @@ async def revoke_device(
         if device is None:
             raise HTTPException(404, "device not found")
         device.status = RouterDeviceStatus.REVOKED
+        device.lan_bypass = None
         await audit(uow, identity, "routers.revoke", f"router:{device.id}")
         await uow.commit()
     await drop_install_code(container, device_id)
+    await forget_lan(container, device_id)
     return OkOut()
 
 
@@ -822,4 +891,5 @@ async def delete_device(
         await uow.router_devices.delete(device)
         await uow.commit()
     await drop_install_code(container, device_id)
+    await forget_lan(container, device_id)
     return OkOut()

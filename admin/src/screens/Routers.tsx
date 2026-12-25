@@ -105,6 +105,24 @@ type PulseTarget = {
   games: string;
   resolve_ip?: string;
 };
+type LanDevice = {
+  mac: string;
+  name: string;
+  ip: string | null;
+  online: boolean;
+  random_mac: boolean;
+  selected: boolean;
+};
+/** «Устройства без VPN» (agent v9): the router's latest device list, kept for an hour while the
+ * customer looks at it, plus the devices picked to skip the VPN. */
+type LanInfo = {
+  supported: boolean;
+  listed_at: string | null;
+  items: LanDevice[];
+  ipv6: boolean;
+  source: "rci" | "ndmc" | "arp" | "none" | null;
+  scan_wanted: boolean;
+};
 type AvailableHost = { uuid: string; remark: string; network: string; is_disabled: boolean };
 type SubSummary = {
   id: number;
@@ -126,6 +144,7 @@ type RouterDetail = RouterDevice & {
   autotune: { note: string; at: string | null } | null;
   games?: GamesInfo;
   restarts?: RestartsInfo;
+  lan?: LanInfo;
 };
 
 function QrImage({ text }: { text: string }) {
@@ -485,6 +504,109 @@ function RestartsBlock({ restarts }: { restarts: RestartsInfo | undefined }) {
   );
 }
 
+const LAN_SOURCE: Record<string, string> = {
+  rci: "список устройств Keenetic",
+  ndmc: "список устройств Keenetic (текстом)",
+  arp: "таблица ARP (имён нет)",
+  none: "устройства не найдены",
+};
+
+function LanBlock({
+  lan,
+  onSave,
+}: {
+  lan: LanInfo | undefined;
+  onSave: (macs: string[]) => Promise<void>;
+}) {
+  const [draft, setDraft] = useState<Set<string> | null>(null);
+  const [saving, setSaving] = useState(false);
+  const items = lan?.items ?? [];
+  const saved = new Set(items.filter((i) => i.selected).map((i) => i.mac));
+  const ticked = draft ?? saved;
+  const changed = ticked.size !== saved.size || [...ticked].some((m) => !saved.has(m));
+  function toggle(mac: string) {
+    const next = new Set(ticked);
+    if (next.has(mac)) next.delete(mac);
+    else next.add(mac);
+    setDraft(next);
+  }
+  return (
+    <div className="grid" style={{ gap: 8 }}>
+      <div className="row" style={{ justifyContent: "space-between", gap: 10 }}>
+        <span className="caps">Устройства без VPN</span>
+        {lan?.supported && (
+          <span className="mono" style={{ fontSize: 12 }}>
+            без VPN: {saved.size}
+          </span>
+        )}
+      </div>
+      {!lan?.supported ? (
+        <span className="dim" style={{ fontSize: 12.5 }}>
+          Нужен агент v9 — выдаётся через «🧪 Агент» и ставится сам.
+        </span>
+      ) : items.length === 0 ? (
+        <span className="dim" style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+          {lan.scan_wanted
+            ? "Роутер пришлёт список при следующем полном цикле (до 5 минут)."
+            : "Список устройств роутер присылает, только когда клиент открыл этот раздел в кабинете или уже выбрал устройства."}
+        </span>
+      ) : (
+        <>
+          <div className="grid" style={{ gap: 4 }}>
+            {items.map((i) => (
+              <label key={i.mac} className="row" style={{ gap: 8, fontSize: 13, cursor: "pointer" }}>
+                <input type="checkbox" checked={ticked.has(i.mac)} onChange={() => toggle(i.mac)} />
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  {i.name || "Без имени"}
+                  {i.random_mac && <span className="dim"> · случайный MAC</span>}
+                </span>
+                <span className="mono dim" style={{ fontSize: 11.5 }}>
+                  {i.ip ?? "—"} · {i.mac}
+                </span>
+                <span style={{ fontSize: 11.5, color: i.online ? "var(--good-ink)" : undefined }} className={i.online ? undefined : "dim"}>
+                  {i.online ? "в сети" : "не в сети"}
+                </span>
+              </label>
+            ))}
+          </div>
+          <div className="dim" style={{ fontSize: 11.5 }}>
+            {lan.source ? `Источник: ${LAN_SOURCE[lan.source] ?? lan.source}` : "Источник: —"}
+            {lan.listed_at ? ` · ${dtTime(lan.listed_at)}` : ""}
+          </div>
+        </>
+      )}
+      {lan?.ipv6 && (
+        <span style={{ color: "var(--warn)", fontSize: 12 }}>
+          ⚠️ В сети клиента включён IPv6: правило «без VPN» работает только по IPv4-адресам.
+        </span>
+      )}
+      {changed && (
+        <div className="row" style={{ gap: 8, justifyContent: "flex-end" }}>
+          <span className="dim" style={{ fontSize: 12 }}>
+            Сохранение перезапустит VPN на роутере (интернет пропадёт на несколько секунд).
+          </span>
+          <button className="btn secondary sm" onClick={() => setDraft(null)}>
+            Отмена
+          </button>
+          <button
+            className="btn primary sm"
+            disabled={saving}
+            onClick={() => {
+              setSaving(true);
+              void onSave([...ticked]).finally(() => {
+                setSaving(false);
+                setDraft(null);
+              });
+            }}
+          >
+            Сохранить
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 type EligibleHost = {
   uuid: string;
   remark: string;
@@ -578,7 +700,9 @@ export default function Routers() {
   const rollout = useQuery({
     queryKey: ["routers", "agent-rollout"],
     queryFn: () =>
-      api.get<{ all: boolean; device_ids: number[] }>("/api/admin/routers/config/agent-rollout"),
+      api.get<{ all: boolean; device_ids: number[]; version: string }>(
+        "/api/admin/routers/config/agent-rollout",
+      ),
     enabled: rolloutOpen,
   });
   useEffect(() => {
@@ -801,6 +925,16 @@ export default function Routers() {
     }
   }
 
+  async function setLan(id: number, macs: string[]) {
+    try {
+      await api.put(`/api/admin/routers/${id}/lan`, { macs });
+      void qc.invalidateQueries({ queryKey: ["routers", id] });
+      toast("✓ Роутер с агентом v9 подхватит за минуту");
+    } catch (e) {
+      toast((e as Error).message);
+    }
+  }
+
   function editPulseTarget(i: number, patch: Partial<PulseTarget>) {
     setPulseDraft((list) => list.map((x, j) => (j === i ? { ...x, ...patch } : x)));
   }
@@ -897,7 +1031,7 @@ export default function Routers() {
             🎮 Игровой пульс
           </button>
           <button className="btn secondary" onClick={() => setRolloutOpen(true)}>
-            🧪 Агент v8
+            🧪 Агент{rollout.data?.version ? ` v${rollout.data.version}` : ""}
           </button>
           <button className="btn secondary" onClick={() => setSplitOpen(true)}>
             🧩 Сплит из панели
@@ -1293,15 +1427,18 @@ export default function Routers() {
       )}
 
       {rolloutOpen && (
-        <Modal title="Агент v8: кому выдавать" onClose={() => setRolloutOpen(false)}>
+        <Modal
+          title={`Агент v${rollout.data?.version ?? "…"}: кому выдавать`}
+          onClose={() => setRolloutOpen(false)}
+        >
           <div className="grid" style={{ gap: 10 }}>
             <div className="dim" style={{ fontSize: 12.5, lineHeight: 1.45 }}>
-              Новый агент (проверка раз в минуту, выбор локации и режим «Напрямую» из кабинета)
-              ставится роутерам из этого списка при их следующем полном цикле, то есть в течение
-              5 минут. Укажите номера роутеров (#… рядом с названием в списке) через запятую, «*» — всем.
-              Пусто — никому: остальные остаются на v7 и продолжают работать, изменения из
-              кабинета доходят до них за 5 минут. Роутер, уже получивший v8, назад не
-              откатывается.
+              Новый агент (v9: «Устройства без VPN» в кабинете — выбранные клиентом устройства
+              домашней сети работают мимо VPN) ставится роутерам из этого списка сам, при их
+              следующем полном цикле, то есть в течение 5 минут. Укажите номера роутеров (#…
+              рядом с названием в списке) через запятую, «*» — всем. Пусто — никому: остальные
+              остаются на своей версии (v7 или v8) и продолжают работать как раньше. Роутер, уже
+              получивший новую версию, назад не откатывается. Список для v8 сюда не переносится.
             </div>
             <input
               className="input mono"
@@ -1555,6 +1692,11 @@ export default function Routers() {
                 onToggle={(on) => void setPulse(detail.data!.id, on)}
               />
               <RestartsBlock restarts={detail.data.restarts} />
+              <LanBlock
+                key={`lan-${detail.data.id}`}
+                lan={detail.data.lan}
+                onSave={(macs) => setLan(detail.data!.id, macs)}
+              />
               {detail.data.claim_url && (
                 <Field label={t.routersClaimTitle}>
                   <div className="grid" style={{ gap: 8 }}>

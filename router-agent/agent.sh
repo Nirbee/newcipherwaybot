@@ -18,7 +18,12 @@
 # last 15 lines of Xray's error log. That tail is the one place clients' activity can show
 # up: Xray logs connections it failed to make, so it may name a site or address a device
 # tried to reach (LAN addresses are masked as «LAN» before sending). The agent doesn't
-# capture traffic, read conntrack or DNS queries, or list the devices on the network.
+# capture traffic or read conntrack or DNS queries.
+# The list of devices on the home network (MAC, LAN address, the name Keenetic shows, online
+# or not — at most 64) is sent only when the server asks for it with «X-Lan-Scan: 1» (v9): the
+# customer opened «Устройства без VPN» in the cabinet, or picked devices there whose traffic
+# goes around the VPN. Otherwise it is not collected at all. MACs and names never go to the
+# agent's own log or event journal.
 #
 # Safety rules:
 # - 503 from /config = panel briefly unreachable, NOT "no config": keep what's applied.
@@ -28,7 +33,7 @@
 
 set -eu
 
-AGENT_VERSION="8"
+AGENT_VERSION="9"
 
 CONF_FILE="${CIPHERWAY_AGENT_CONF:-/opt/etc/cipherway-agent/agent.conf}"
 # Where crond may read our line from (see cron_state); overridable for tests only.
@@ -46,6 +51,11 @@ DNS_PROBE_DOMAIN="4pda.to"
 FULL_CYCLE_SECONDS=270
 # Locations are probed every N-th full cycle (see self_test).
 CAND_EVERY_RUNS=3
+# «Устройства без VPN» (v9): at most this many devices per report; /proc/net/arp is the
+# fallback when Keenetic's own host list can't be read (overridable for tests only).
+LAN_MAX_DEVICES=64
+LAN_ARP_FILE="${CIPHERWAY_AGENT_ARP:-/proc/net/arp}"
+LAN_RCI_URL="${CIPHERWAY_AGENT_RCI:-http://127.0.0.1:79/rci/show/ip/hotspot}"
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG_FILE"
@@ -247,6 +257,19 @@ router_model() {
         | awk -F': *' '/^ *(model|title|release):/ {printf "%s ", $2}' | sed 's/ *$//'
 }
 
+# Does the home network have IPv6? The «without VPN» rule matches IPv4 addresses only, so with
+# IPv6 on part of a picked device's traffic may still go through Xray — the cabinet says so.
+lan_ipv6_state() {
+    command -v ip >/dev/null 2>&1 || return 0
+    # Internet-routable addresses (2000::/3) on any LAN bridge; local fd00:: ones don't count.
+    if ip -6 -o addr show scope global 2>/dev/null \
+        | awk '$2 ~ /^br/ && $4 ~ /^[23]/ { found = 1 } END { exit !found }'; then
+        echo on
+    else
+        echo off
+    fi
+}
+
 xkeen_version() {
     grep -m1 '^xkeen_current_version=' /opt/sbin/.xkeen/01_info/01_info_variable.sh 2>/dev/null \
         | cut -d'"' -f2
@@ -369,12 +392,13 @@ build_diagnostics() {
         --arg dns_1111 "$(resolve "$DNS_PROBE_DOMAIN" 1.1.1.1)" \
         --arg opt_free "$(df -h /opt 2>/dev/null | awk 'NR==2 {print $4}')" \
         --arg xray_test "$(xray_test_summary)" \
+        --arg lan_ipv6 "$(lan_ipv6_state 2>/dev/null || true)" \
         '{agent_version: $agent_version, xkeen_version: $xkeen_version, router: $router,
           route_only: $route_only, ports_proxied: $ports_proxied,
           ports_excluded: $ports_excluded, confdir_files: $confdir_files, cron: $cron,
           dns_probe: $dns_probe, dns_router: $dns_router, dns_1111: $dns_1111,
           opt_free: $opt_free, xray_test: $xray_test, self_test: $self_test,
-          xray_errors: $xray_errors}'
+          xray_errors: $xray_errors, lan_ipv6: $lan_ipv6}'
 }
 
 events_json() {
@@ -512,6 +536,102 @@ game_pulse() {
     log "pulse: $measured of $total measurements in $(($(date +%s) - began)) s"
 }
 
+# --- «Устройства без VPN» (v9) ----------------------------------------------------------
+# Only when /config answered «X-Lan-Scan: 1». Source: Keenetic's own host list (the names the
+# customer sees in the web UI) as JSON from the router's local RCI — the way XKeen reads it —
+# else the same list as text (ndmc "show ip hotspot"), else the kernel's ARP table on the LAN
+# bridges. Each prints «mac<TAB>ip<TAB>active 1|0<TAB>name» lines; the server checks every
+# field again. Any failure here just means an empty list — never a failed run.
+
+# No regex functions here: Entware's plain «jq» package is built without them.
+lan_hosts_rci() {
+    curl -s -m 5 "$LAN_RCI_URL" 2>/dev/null | jq -r '
+        (.host // []) | (if type == "array" then . else [.] end)[] | select(type == "object")
+        | [ (.mac // "" | tostring | ascii_downcase),
+            (.ip // "" | tostring),
+            (if (.active == true or .active == "yes") then "1" else "0" end),
+            ((if (.name // "") != "" then .name else (.hostname // "") end)
+                | tostring | split("\t") | join(" ") | split("\r") | join(" ")
+                | split("\n") | join(" ") | .[0:120]) ]
+        | join("\t")' 2>/dev/null
+}
+
+lan_hosts_ndmc() {
+    command -v ndmc >/dev/null 2>&1 || return 0
+    ndmc -c "show ip hotspot" 2>/dev/null | tr -d '\r' | awk '
+        # One «host:» block per device. Keenetic aligns the keys of a block on their colon
+        # (right-aligned) or on their first letter; a nested block («interface:» with its own
+        # «name:») sits deeper. Keys count only on the level of «mac:» in that block.
+        function flush(   i, nm, hn, ip, act) {
+            if (mac != "") {
+                nm = ""; hn = ""; ip = ""; act = "0"
+                for (i = 1; i <= n; i++) {
+                    if (S[i] != ms && C[i] != mc) continue
+                    if (K[i] == "ip" && ip == "") ip = V[i]
+                    else if (K[i] == "name" && nm == "") nm = V[i]
+                    else if (K[i] == "hostname" && hn == "") hn = V[i]
+                    else if (K[i] == "active") act = (V[i] == "yes" || V[i] == "true" || V[i] == "1") ? "1" : "0"
+                }
+                if (nm == "") nm = hn
+                gsub(/\t/, " ", nm)
+                print mac "\t" ip "\t" act "\t" substr(nm, 1, 120)
+            }
+            mac = ""; n = 0; ms = -1; mc = -1
+        }
+        /^[ \t]*host:[ \t]*$/ { flush(); inhost = 1; next }
+        !inhost { next }
+        {
+            if (!match($0, /^ *[A-Za-z0-9_-]+:/)) next
+            col = RLENGTH
+            pre = $0; sub(/[^ ].*$/, "", pre)
+            start = length(pre) + 1
+            key = substr($0, start, col - start)
+            val = substr($0, col + 1); sub(/^[ \t]+/, "", val); sub(/[ \t]+$/, "", val)
+            if (key == "mac" && mac == "") { mac = tolower(val); ms = start; mc = col; next }
+            n++; K[n] = key; V[n] = val; S[n] = start; C[n] = col
+        }
+        END { flush() }
+    '
+}
+
+lan_hosts_arp() {
+    [ -r "$LAN_ARP_FILE" ] || return 0
+    # Complete entries (flags not 0x0) on the LAN bridges only: the ISP's gateway on the WAN
+    # port is no device of this home.
+    awk 'NR > 1 && $3 != "0x0" && $4 != "00:00:00:00:00:00" && $6 ~ /^br/ {
+        print tolower($4) "\t" $1 "\t1\t" }' "$LAN_ARP_FILE"
+}
+
+# The router's own LAN addresses: the server never puts these in a rule.
+lan_router_ips() {
+    command -v ip >/dev/null 2>&1 || return 0
+    ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^br/ { sub(/\/.*/, "", $4); print $4 }'
+}
+
+lan_devices_json() {
+    lt="$STATE_DIR/lan.tsv"
+    src="rci"
+    lan_hosts_rci > "$lt" 2>/dev/null || true
+    if [ ! -s "$lt" ]; then
+        src="ndmc"
+        lan_hosts_ndmc > "$lt" 2>/dev/null || true
+    fi
+    if [ ! -s "$lt" ]; then
+        src="arp"
+        lan_hosts_arp > "$lt" 2>/dev/null || true
+    fi
+    [ -s "$lt" ] || src="none"
+    # Online devices first, so the cap never drops a device that is on right now.
+    { awk -F'\t' '$3 == "1"' "$lt"; awk -F'\t' '$3 != "1"' "$lt"; } 2>/dev/null \
+        | head -n "$LAN_MAX_DEVICES" \
+        | jq -Rn --arg src "$src" --arg rips "$(lan_router_ips 2>/dev/null | tr '\n' ' ')" \
+            '{source: $src, router_ips: ($rips | split(" ") | map(select(. != ""))),
+              items: [inputs | split("\t") | select(length >= 3)
+                | {mac: .[0], ip: .[1], active: (.[2] == "1"), name: (.[3] // "")}]}' \
+        || true
+    rm -f "$lt"
+}
+
 send_heartbeat() {
     running=false
     is_xray_running && running=true
@@ -520,6 +640,13 @@ send_heartbeat() {
     printf '%s' "$events" | jq -e 'type == "array"' >/dev/null 2>&1 || events='[]'
     printf '%s' "${PULSE_JSON:-null}" | jq -e 'type == "object"' >/dev/null 2>&1 \
         || PULSE_JSON="null"
+    lan="null"
+    if [ "${LAN_SCAN:-0}" = "1" ]; then
+        lan="$(lan_devices_json 2>/dev/null)" || lan="null"
+        printf '%s' "$lan" | jq -e 'type == "object"' >/dev/null 2>&1 || lan="null"
+        # Count only: MACs and names stay out of the log.
+        [ "$lan" = "null" ] || log "lan: $(printf '%s' "$lan" | jq '.items | length' 2>/dev/null) devices listed"
+    fi
     body="$(jq -n \
         --argjson xray_running "$running" \
         --arg xray_version "$(xray_version)" \
@@ -528,8 +655,10 @@ send_heartbeat() {
         --argjson diagnostics "$diag" \
         --argjson events "$events" \
         --argjson pulse "$PULSE_JSON" \
+        --argjson lan_devices "$lan" \
         '{xray_running: $xray_running, xray_version: $xray_version, last_error: $last_error,
-          external_ip: $external_ip, diagnostics: $diagnostics, events: $events, pulse: $pulse}
+          external_ip: $external_ip, diagnostics: $diagnostics, events: $events, pulse: $pulse,
+          lan_devices: $lan_devices}
          | with_entries(select(.value != "" and .value != null and .value != []))')"
     curl -sS -m 15 -o /dev/null -w '%{http_code}' \
         -H "Authorization: Bearer $TOKEN" \
@@ -761,6 +890,7 @@ main() {
 
     advertised="$(grep -i '^x-agent-version:' "$headers_tmp" 2>/dev/null | sed 's/^[^:]*: *//; s/[[:space:]]*$//')"
     pulse_rev="$(grep -i '^x-pulse-rev:' "$headers_tmp" 2>/dev/null | sed 's/^[^:]*: *//; s/[[:space:]]*$//')"
+    LAN_SCAN="$(grep -i '^x-lan-scan:' "$headers_tmp" 2>/dev/null | sed 's/^[^:]*: *//; s/[[:space:]]*$//')" || LAN_SCAN=""
     rm -f "$headers_tmp" "$body_tmp"
 
     PULSE_JSON="null"

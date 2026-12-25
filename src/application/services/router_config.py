@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.application.dto.panel import PanelHost
+from src.application.services.router_lan import bypass_rule
 
 _VISION_FLOW = "xtls-rprx-vision"
 # Reality+vision only applies to the tcp transport — Xray >=25.x renamed it "raw"; both
@@ -170,6 +171,7 @@ def build_outbounds(
     subscription_outbounds: Sequence[dict[str, Any]] | None = None,
     candidates: Sequence[PanelHost] = (),
     direct_mode: bool = False,
+    bypass_sources: Sequence[str] = (),
 ) -> dict[str, Any]:
     """``hosts`` must already be the small candidate set picked for ONE router (its primary +
     optional backup) — never a whole squad.
@@ -189,6 +191,11 @@ def build_outbounds(
     ``direct_mode`` is the customer's «Напрямую» switch: every client connection leaves direct,
     while the proxy outbounds, observatory and self-test ports stay exactly as they are — the
     agent keeps measuring, and turning VPN back on needs no other change.
+
+    ``bypass_sources`` are the LAN addresses of the customer's «Устройства без VPN» (see
+    router_lan): one rule sends everything from them direct, right after the self-test rules
+    and before every rule of the split template (its block lists included). Not needed when
+    everything goes direct anyway («Напрямую», no subscription), so it isn't added then.
     """
     proxies: list[dict[str, Any]] = []
     if subscription_active:
@@ -247,7 +254,9 @@ def build_outbounds(
         if direct_mode:
             # Nothing of the split-tunnel template applies: no block lists, no VPN DNS.
             rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "direct"})
-        elif template is not None:
+        elif bypass_sources:
+            rules.append(bypass_rule(bypass_sources))
+        if not direct_mode and template is not None:
             rules.extend(template.rules)
             if template.fallback_tag:
                 balancer["fallbackTag"] = template.fallback_tag
@@ -596,13 +605,17 @@ def config_revision(
     backup: str | None,
     direct_on: bool,
     eligible_stamp: str,
+    bypass: str = "",
 ) -> str:
     """Cheap fingerprint of everything the customer or admin can flip about a config, computed
     from the device row alone — the per-minute agent check must never cost a panel call. Panel
-    side changes (hosts, subscription) are still picked up by the 5-minute full fetch."""
-    raw = "|".join(
-        [mode, pinned or "-", primary or "-", backup or "-", str(direct_on), eligible_stamp]
-    )
+    side changes (hosts, subscription) are still picked up by the 5-minute full fetch.
+    ``bypass`` (router_lan.bypass_stamp: the picked devices' addresses, sorted) joins only when
+    set, so a router without «Устройства без VPN» keeps the revision it always had."""
+    parts = [mode, pinned or "-", primary or "-", backup or "-", str(direct_on), eligible_stamp]
+    if bypass:
+        parts.append(f"lan:{bypass}")
+    raw = "|".join(parts)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 

@@ -30,7 +30,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
-from src.application.services import game_pulse
+from src.application.services import game_pulse, router_lan
 from src.application.services.router_config import (
     CANDIDATE_PREFIX,
     ProbeScore,
@@ -93,6 +93,10 @@ def _agent_version() -> str:
 # Advertised on every /config reply; an agent seeing a different value fetches /agent.sh and
 # replaces itself — so a fix ships to the whole fleet with a deploy, no SSH to any router.
 _AGENT_VERSION = _agent_version()
+
+
+def current_agent_version() -> str:
+    return _AGENT_VERSION
 
 
 # Xray the installer puts on a router: the version the Remnawave nodes run, not whatever is
@@ -420,6 +424,7 @@ def device_revision(device: RouterDevice, stamp: str, now: dt.datetime | None = 
         backup=device.backup_host_uuid,
         direct_on=device_is_direct(device, now),
         eligible_stamp=stamp,
+        bypass=router_lan.bypass_stamp(device.lan_bypass),
     )
 
 
@@ -459,11 +464,14 @@ async def pulse_device_ids(container: AppContainer) -> set[int]:
 
 
 # --- staged agent rollout -----------------------------------------------------------------
-# Which routers are offered the current agent (v8) — a bot_config row like the pulse list: a list
-# of device ids, or "*" for every router. Nothing listed = nobody: the rest keep being told the
-# previous version, which this server still fully serves (a v7 agent sees «7» and stays put).
-AGENT_ROLLOUT_KEY = "ROUTER_AGENT_V8_DEVICES"
-PREVIOUS_AGENT_VERSION = "7"
+# Which routers are offered the current agent (v9) — a bot_config row like the pulse list: a list
+# of device ids, or "*" for every router. Nothing listed = nobody: the rest are told the version
+# they already run (a v8 agent sees «8», a v7 one «7», and stays put), which this server still
+# fully serves. A new row per version, so a list made for v8 doesn't hand out v9 by itself.
+AGENT_ROLLOUT_KEY = "ROUTER_AGENT_V9_DEVICES"
+PREVIOUS_AGENT_VERSION = "8"
+# Oldest agent told to stay on its own version (older ones never updated outside a rollout).
+_OLDEST_KEPT_AGENT = 7
 
 
 async def agent_rollout(container: AppContainer) -> tuple[bool, set[int]]:
@@ -496,17 +504,20 @@ def _reported_agent_version(device: RouterDevice) -> int:
 async def advertised_agent_version(container: AppContainer, device: RouterDevice) -> str:
     """X-Agent-Version for this router. A router already on the current agent is never told an
     older one (the script served is always the current one, so that would only fail and log);
-    the others get it only once they're in the rollout list."""
+    the others get it only once they're in the rollout list, and until then hear their own
+    version — nothing to download, nothing logged."""
     if not _AGENT_VERSION.isdigit():
         return _AGENT_VERSION
-    if _reported_agent_version(device) >= int(_AGENT_VERSION):
+    reported = _reported_agent_version(device)
+    if reported >= int(_AGENT_VERSION):
         return _AGENT_VERSION
+    stay = str(reported) if reported >= _OLDEST_KEPT_AGENT else PREVIOUS_AGENT_VERSION
     try:
         everyone, ids = await agent_rollout(container)
     except Exception:
         log.warning("agent rollout list unavailable", device_id=device.id)
-        return PREVIOUS_AGENT_VERSION
-    return _AGENT_VERSION if everyone or device.id in ids else PREVIOUS_AGENT_VERSION
+        return stay
+    return _AGENT_VERSION if everyone or device.id in ids else stay
 
 
 # --- full split rules from the panel's subscription template --------------------------------
@@ -637,6 +648,112 @@ def probe_through_vpn(template: RoutingTemplate) -> RoutingTemplate:
     """``template`` with the clients'-path probe's host pinned to the balancer, first, then the
     smart-TV platforms' region checks sent direct."""
     return replace(template, rules=(_ROUTED_PROBE_RULE, _TV_PLATFORM_RULE, *template.rules))
+
+
+# --- «Устройства без VPN» (agent v9) ----------------------------------------------------------
+# The agent lists the home's devices only when asked (X-Lan-Scan: 1 on /config): while the
+# customer has the block open in the cabinet (LAN_WANT_SECONDS after the last look) or while some
+# device is picked (its address must be followed). The list itself is kept in redis for
+# LAN_LIST_SECONDS; the database holds only the picked devices (RouterDevice.lan_bypass).
+LAN_AGENT_VERSION = 9
+LAN_WANT_SECONDS = 3600
+LAN_LIST_SECONDS = 3600
+
+
+def lan_supported(device: RouterDevice) -> bool:
+    return _reported_agent_version(device) >= LAN_AGENT_VERSION
+
+
+async def lock_device(uow: Any, device_id: int) -> RouterDevice | None:
+    """The router's row locked until the transaction ends: a heartbeat following addresses and a
+    «Сохранить» both rewrite lan_bypass, and neither may undo the other. Must be the first read
+    of that row in the transaction. (No-op on SQLite.)"""
+    device: RouterDevice | None = await uow.session.get(
+        RouterDevice, device_id, with_for_update=True
+    )
+    return device
+
+
+async def forget_lan(container: AppContainer, device_id: int) -> None:
+    """A revoked or deleted router: its home's device list goes at once, not in an hour."""
+    try:
+        await container.redis.delete(f"agent:lan:{device_id}", f"agent:lanwant:{device_id}")
+    except Exception:
+        log.warning("agent: lan list not dropped", device_id=device_id)
+
+
+async def request_lan_scan(container: AppContainer, device_id: int) -> None:
+    await _redis_set(container, f"agent:lanwant:{device_id}", "1", LAN_WANT_SECONDS)
+
+
+async def lan_block_open(container: AppContainer, device_id: int) -> bool:
+    """The customer looked at «Устройства без VPN» within the last hour."""
+    return bool(await _redis_get(container, f"agent:lanwant:{device_id}"))
+
+
+async def lan_scan_wanted(container: AppContainer, device: RouterDevice) -> bool:
+    if device.lan_bypass:  # picked devices: their addresses must be followed
+        return True
+    return await lan_block_open(container, device.id)
+
+
+async def lan_report(container: AppContainer, device_id: int) -> dict[str, Any] | None:
+    """The router's latest device list ({at, source, items, router_ips}) or None."""
+    raw = await _redis_get(container, f"agent:lan:{device_id}")
+    try:
+        value = json.loads(raw) if raw else None
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) and isinstance(value.get("items"), list) else None
+
+
+def mask_lan(view: dict[str, Any]) -> dict[str, Any]:
+    """The same block for a read-only AI key or a demo session: which devices there are and what
+    is picked, without the home's device names and full MACs."""
+    items = [
+        {**i, "name": "***" if i["name"] else "", "mac": f"**:**:**:**:{i['mac'][-5:]}"}
+        for i in view["items"]
+    ]
+    return {**view, "items": items}
+
+
+def lan_view(device: RouterDevice, report: dict[str, Any] | None) -> dict[str, Any]:
+    """The block's content: the router's latest list with the picked devices ticked, plus the
+    picked ones the list doesn't show right now (switched off). Names are plain text — the
+    pages render them as text, never as HTML."""
+    picked = {e["mac"]: e for e in router_lan.entries(device.lan_bypass)}
+    items: list[dict[str, Any]] = []
+    for i in (report or {}).get("items") or []:
+        items.append(
+            {
+                "mac": i["mac"],
+                "name": i["name"] or (picked[i["mac"]]["name"] if i["mac"] in picked else ""),
+                "ip": i["ip"],
+                "online": bool(i["active"]),
+                "random_mac": router_lan.is_random_mac(i["mac"]),
+                "selected": i["mac"] in picked,
+            }
+        )
+    listed = {i["mac"] for i in items}
+    for mac, e in picked.items():
+        if mac not in listed:
+            items.append(
+                {
+                    "mac": mac,
+                    "name": e["name"],
+                    "ip": e["ip"],
+                    "online": False,
+                    "random_mac": router_lan.is_random_mac(mac),
+                    "selected": True,
+                }
+            )
+    return {
+        "supported": lan_supported(device),
+        "listed_at": (report or {}).get("at"),
+        "items": items,
+        # IPv6 in the home network: the rule matches IPv4 only (see the block's hint).
+        "ipv6": str((device.diagnostics or {}).get("lan_ipv6") or "") == "on",
+    }
 
 
 async def pulse_targets(container: AppContainer) -> list[dict[str, str]]:
@@ -898,6 +1015,7 @@ async def get_config(
         subscription_outbounds=subscription_outbounds,
         candidates=candidates,
         direct_mode=device_is_direct(device, now),
+        bypass_sources=router_lan.bypass_ips(device.lan_bypass),
     )
     etag = config_etag(config)
     rev = device_revision(device, await revision_stamp(container, eligible), now)
@@ -909,6 +1027,8 @@ async def get_config(
     except Exception:
         log.warning("agent config: pulse revision unavailable", device_id=device.id)
         pulse_rev = ""
+    # Agent v9 lists the home's devices only on this «1»; older agents ignore the header.
+    lan_scan = "1" if await lan_scan_wanted(container, device) else "0"
 
     if if_none_match and if_none_match.strip('"') == etag:
         # Writes only when the revision moved: a 304 is the usual answer and must stay free.
@@ -924,6 +1044,7 @@ async def get_config(
                 "X-Agent-Version": advertised,
                 "X-Pulse-Rev": pulse_rev,
                 "X-Config-Rev": rev,
+                "X-Lan-Scan": lan_scan,
             },
         )
 
@@ -938,6 +1059,7 @@ async def get_config(
     response.headers["X-Agent-Version"] = advertised
     response.headers["X-Pulse-Rev"] = pulse_rev
     response.headers["X-Config-Rev"] = rev
+    response.headers["X-Lan-Scan"] = lan_scan
     return config
 
 
@@ -1385,8 +1507,16 @@ async def heartbeat(
 ) -> None:
     if not await _rate_limit_ok(container, f"agent:hb:{device.id}"):
         raise HTTPException(429, "too many requests")
+    # Agent v9: the home's devices, sent only when /config asked for them.
+    lan_raw = body.get("lan_devices")
+    lan_open = lan_raw is not None and await lan_block_open(container, device.id)
+    lan: dict[str, Any] | None = None
     async with container.uow() as uow:
-        fresh = await uow.router_devices.get(device.id)
+        fresh = (
+            await lock_device(uow, device.id)
+            if lan_raw is not None
+            else await uow.router_devices.get(device.id)
+        )
         if fresh is None:
             return
         fresh.last_seen_at = dt.datetime.now(dt.UTC)
@@ -1406,8 +1536,18 @@ async def heartbeat(
         stored = isinstance(diagnostics, dict) and len(json.dumps(diagnostics)) <= _DIAGNOSTICS_MAX
         if stored:
             fresh.diagnostics = diagnostics
+        if lan_open or (lan_raw is not None and fresh.lan_bypass):
+            lan = router_lan.parse_report(lan_raw)
+        if lan is not None and fresh.lan_bypass:
+            # The selection — and with it the config revision, i.e. an Xray restart — only
+            # changes when a picked device's address really moved.
+            refreshed = router_lan.refresh_bypass(fresh.lan_bypass, lan)
+            if refreshed != fresh.lan_bypass:
+                fresh.lan_bypass = refreshed
         await uow.commit()
         live = subscription_live(await uow.subscriptions.get(fresh.subscription_id))
+    if lan is not None and lan_open:
+        await _store_lan_report(container, device.id, lan)
     if stored:
         direct_on = device_is_direct(fresh)
         await _alert_on_vpn_change(
@@ -1426,6 +1566,21 @@ async def heartbeat(
         device.id,
         body.get("events", extra.get("events")),
         body.get("pulse", extra.get("pulse")),
+    )
+
+
+async def _store_lan_report(
+    container: AppContainer, device_id: int, report: dict[str, Any]
+) -> None:
+    """Keeps the list for the cabinet: redis, an hour, and only while the customer looks at it —
+    with devices picked the router reports every 5 minutes, but the list of the whole home isn't
+    kept for that."""
+    stored = {"at": dt.datetime.now(dt.UTC).isoformat(), **report}
+    await _redis_set(
+        container,
+        f"agent:lan:{device_id}",
+        json.dumps(stored, ensure_ascii=False, separators=(",", ":")),
+        LAN_LIST_SECONDS,
     )
 
 

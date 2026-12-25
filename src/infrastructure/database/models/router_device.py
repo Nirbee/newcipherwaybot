@@ -55,6 +55,10 @@ class RouterDevice(IntPk, TimestampMixin, Base):
     # switched off. Past values are simply inactive.
     direct_until: Mapped[dt.datetime | None] = mapped_column(AwareDateTime)
     direct_forever: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # «Устройства без VPN»: the customer's picked LAN devices, [{mac, name, ip}] (router_lan).
+    # Only the picked ones are kept here, with the last address the router reported; the full
+    # device list lives in redis for an hour, refreshed only while the customer looks at it.
+    lan_bypass: Mapped[list[Any] | None] = mapped_column(JsonB)
 
     # Set after generating a config; compared against the agent's If-None-Match so an
     # unchanged config short-circuits to a 304 instead of resending the same JSON every poll.

@@ -31,6 +31,15 @@
     rtForced: "Локацию этого роутера задаёт администратор.",
     rtNoLocs: "Список локаций пока недоступен.",
     rtTooOften: "Слишком часто — попробуйте позже",
+    rtLan: "Устройства без VPN", rtLanOpen: "Выбрать устройства", rtLanCount: (n) => `без VPN: ${n}`,
+    rtLanHint: "Телевизор со стримингами (Okko, Кион, Wink) или игровой ПК — отметьте, и он будет работать без VPN. Сайты, которые без VPN не открываются (например, YouTube), на нём тоже не откроются. Остальные устройства — через VPN.",
+    rtLanOld: "Функция появится, когда программа на роутере обновится. Обновление приходит само — делать ничего не нужно.",
+    rtLanWait: "Роутер собирает список устройств — это займёт до 5 минут.",
+    rtLanEmpty: "Роутер не нашёл устройств. Проверьте, что они подключены, и откройте список позже.",
+    rtLanNoName: "Без имени", rtLanOnline: "в сети", rtLanOffline: "не в сети",
+    rtLanRandom: "Телефон со случайным адресом: если он сменит адрес, отметьте его заново.",
+    rtLanIpv6: "В домашней сети включён IPv6: часть трафика отмеченных устройств может идти через VPN. Если стриминг не работает, отключите IPv6 в настройках интернет-подключения роутера — это подействует на весь дом.",
+    rtLanWarn: "Сохранение на несколько секунд оборвёт интернет дома.", rtLanSave: "Сохранить", rtLanSaved: "Сохранено",
     active: "Подписка активна", inactive: "Нет подписки", trial: "Пробный период",
     daysLeft: "дней осталось", till: "до", renew: "Продлить", buy: "Купить",
     choosePlan: "Тариф", payMethod: "Оплата", refTitle: "Пригласи друга",
@@ -111,6 +120,15 @@
     rtForced: "The location of this router is set by the administrator.",
     rtNoLocs: "The location list is unavailable right now.",
     rtTooOften: "Too many changes — try again later",
+    rtLan: "Devices without VPN", rtLanOpen: "Choose devices", rtLanCount: (n) => `without VPN: ${n}`,
+    rtLanHint: "A TV with streaming apps or a gaming PC — tick it and it works without VPN. Sites blocked without VPN won't open on it. All other devices stay on VPN.",
+    rtLanOld: "This appears once the router's software updates. The update comes by itself — nothing to do.",
+    rtLanWait: "The router is collecting its device list — this takes up to 5 minutes.",
+    rtLanEmpty: "The router found no devices. Check they are connected and open the list later.",
+    rtLanNoName: "No name", rtLanOnline: "online", rtLanOffline: "offline",
+    rtLanRandom: "A phone with a random address: if it changes the address, tick it again.",
+    rtLanIpv6: "IPv6 is on in your home network: part of the ticked devices' traffic may still go via VPN. If streaming fails, turn IPv6 off in the router's internet connection settings — it applies to the whole home.",
+    rtLanWarn: "Saving drops the home internet for a few seconds.", rtLanSave: "Save", rtLanSaved: "Saved",
     active: "Subscription active", inactive: "No subscription", trial: "Trial",
     daysLeft: "days left", till: "till", renew: "Renew", buy: "Buy",
     choosePlan: "Plan", payMethod: "Payment", refTitle: "Invite a friend",
@@ -313,7 +331,7 @@
   }
 
   // ---------- state ----------
-  const state = { tab: "home", me: null, routers: null, routerDur: "1h", routerPick: null, routerPoll: null, routerPollUntil: 0, plans: null, constructor: null, referral: null, payments: null, connection: null, tariffSel: 0, planSel: 0, routerTariffSel: 0, routerPlanSel: 0, cPerSel: 0, cPackSel: 0, paySel: "balance", devices: undefined, topupOpen: false, topupAmountSel: 0, topupPaySel: "balance", topupCustom: "" };
+  const state = { tab: "home", me: null, routers: null, routerDur: "1h", routerPick: null, routerPoll: null, routerPollUntil: 0, routerLan: {}, plans: null, constructor: null, referral: null, payments: null, connection: null, tariffSel: 0, planSel: 0, routerTariffSel: 0, routerPlanSel: 0, cPerSel: 0, cPackSel: 0, paySel: "balance", devices: undefined, topupOpen: false, topupAmountSel: 0, topupPaySel: "balance", topupCustom: "" };
   // Preset top-up amounts (RUB) offered in the mini-app — mirrors the bot's own topup_amount
   // presets (src/bot/handlers/purchase.py); the server re-validates against MIN_DEPOSIT_AMOUNT
   // regardless of which preset the client claims to have tapped.
@@ -970,6 +988,89 @@
         : null,
     ]);
   }
+  // «Устройства без VPN»: opening the block asks the router for its device list (up to 5 min);
+  // the ticks go together on «Сохранить» — every save restarts the router's VPN once.
+  async function routerLanLoad(r) {
+    const st = state.routerLan[r.id];
+    if (!st) return;
+    try {
+      const d = await api("GET", `/api/cabinet/routers/${r.id}/lan`);
+      const first = !st.data;
+      st.data = d;
+      if (first) st.draft = new Set((d.items || []).filter((i) => i.selected).map((i) => i.mac));
+      render();
+    } catch (e) {
+      toast(routerError(e));
+    }
+  }
+  function routerLanOpen(r) {
+    haptic();
+    const st = (state.routerLan[r.id] = { data: null, draft: new Set(), until: Date.now() + 6 * 60 * 1000 });
+    routerLanLoad(r);
+    if (!mock) {
+      st.timer = setInterval(() => {
+        if (state.routerLan[r.id] !== st || Date.now() > st.until) { clearInterval(st.timer); return; }
+        if (!document.hidden) routerLanLoad(r);
+      }, 15000);
+    }
+    render();
+  }
+  async function routerLanSave(r) {
+    haptic();
+    const st = state.routerLan[r.id];
+    try {
+      await api("PUT", `/api/cabinet/routers/${r.id}/lan`, { macs: [...st.draft] });
+      toast(T.rtLanSaved);
+      haptic("ok");
+      st.data = null;
+      await routerLanLoad(r);
+      routerPatch(r, {});
+    } catch (e) {
+      toast(routerError(e));
+    }
+  }
+  function routerLan(r) {
+    const info = r.lan || { supported: false, selected: 0 };
+    const head = el("div", { class: "row spread", style: "margin-top:14px" }, [
+      el("div", { class: "h-cap", text: T.rtLan }),
+      info.selected ? el("span", { class: "sub", style: "font-size:12.5px", text: T.rtLanCount(info.selected) }) : null,
+    ]);
+    const note = (text, warn) => el("div", { class: "sub", style: `font-size:12.5px;margin-top:6px${warn ? ";color:var(--warn)" : ""}`, text });
+    if (!info.supported) return el("div", {}, [head, note(T.rtLanOld)]);
+    const st = state.routerLan[r.id];
+    const kids = [head, note(T.rtLanHint)];
+    if (!st) {
+      kids.push(el("button", { class: "btn", style: "margin-top:10px", ...(r.can_manage ? {} : { disabled: "" }), onclick: () => routerLanOpen(r), text: T.rtLanOpen }));
+      return el("div", {}, kids);
+    }
+    const d = st.data;
+    if (!d) return el("div", {}, kids);
+    const items = d.items || [];
+    if (!items.length) kids.push(note(d.listed_at ? T.rtLanEmpty : T.rtLanWait));
+    const rows = items.map((i) => {
+      const on = st.draft.has(i.mac);
+      const meta = [i.ip, i.online ? T.rtLanOnline : T.rtLanOffline].filter(Boolean).join(" · ");
+      return el("button", {
+        class: `rt-loc${on ? " on" : ""}`,
+        onclick: () => { if (on) st.draft.delete(i.mac); else st.draft.add(i.mac); haptic(); render(); },
+      }, [
+        el("span", { style: "min-width:0;overflow-wrap:anywhere" }, [
+          el("span", { class: "rt-loc-name", text: (on ? "✓ " : "○ ") + (i.name || `${T.rtLanNoName} (${i.mac.slice(-5)})`) }),
+          i.random_mac ? el("div", { class: "sub", style: "font-size:12px;font-weight:400;margin-top:2px", text: T.rtLanRandom }) : null,
+        ]),
+        el("span", { class: "rt-loc-meta", text: meta }),
+      ]);
+    });
+    if (rows.length) kids.push(el("div", { class: "rt-locs", style: "margin-top:8px" }, rows));
+    if (d.ipv6) kids.push(note(T.rtLanIpv6, true));
+    const saved = new Set(items.filter((i) => i.selected).map((i) => i.mac));
+    const changed = saved.size !== st.draft.size || [...st.draft].some((m) => !saved.has(m));
+    if (changed) {
+      kids.push(note(T.rtLanWarn));
+      kids.push(el("button", { class: "btn primary", style: "margin-top:10px", ...(r.can_manage ? {} : { disabled: "" }), onclick: () => routerLanSave(r), text: T.rtLanSave }));
+    }
+    return el("div", {}, kids);
+  }
   function routerCard(r) {
     const direct = r.vpn_mode === "direct";
     const dur = state.routerDur || "1h";
@@ -1003,6 +1104,7 @@
       r.can_choose_location
         ? routerLocations(r)
         : el("div", { class: "sub", style: "font-size:12.5px;margin-top:12px", text: T.rtForced + (r.location && r.location.name ? ` ${T.rtNow}: ${r.location.name}` : "") }),
+      routerLan(r),
     ]);
   }
   // Above the storefront of the Router tab; absent for customers with no router.

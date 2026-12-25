@@ -1,8 +1,11 @@
 """Cabinet: «Мой роутер» — the customer's own switches for their home router.
 
-Two things a customer may change, only on a router whose subscription is theirs:
+What a customer may change, only on a router whose subscription is theirs:
 * «Напрямую»: the home's traffic bypasses VPN for a while (router keeps measuring);
-* the location: a pinned primary server, AUTO routers only (on FORCE ones an admin sets it).
+* the location: a pinned primary server, AUTO routers only (on FORCE ones an admin sets it);
+* «Устройства без VPN»: devices of the home network whose traffic always skips the VPN (agent
+  v9; the router lists its devices only while the customer has this block open or has picked
+  some — see router_lan).
 
 Each change alters the config the agent applies, and applying it restarts Xray — the whole home
 loses internet for a few seconds. Hence the rate limits below, and why a repeat of the current
@@ -22,6 +25,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from src.application.dto.panel import PanelHost
+from src.application.services import router_lan
 from src.application.services.router_config import (
     location_hosts,
     location_id,
@@ -39,7 +43,12 @@ from src.web.routes.agent import (
     device_is_direct,
     device_is_online,
     device_revision,
+    lan_report,
+    lan_supported,
+    lan_view,
     location_pings,
+    lock_device,
+    request_lan_scan,
     revision_stamp,
     subscription_live,
 )
@@ -50,6 +59,8 @@ router = APIRouter(prefix="/api/cabinet/routers", tags=["cabinet"])
 
 _DIRECT_PER_HOUR = 20
 _LOCATION_PER_HOUR = 6
+# «Сохранить» in «Устройства без VPN»: one save = at most one Xray restart.
+_LAN_PER_HOUR = 10
 # A customer with several routers legitimately flips each of them; one router is one home.
 _USER_MULTIPLIER = 3
 _HOUR = 3600
@@ -69,6 +80,11 @@ class DirectIn(BaseModel):
 
 class LocationIn(BaseModel):
     host: str | None = Field(None, max_length=32)  # an id from the list, null = «Авто»
+
+
+class LanIn(BaseModel):
+    # The whole selection at once («Сохранить»), so several ticks cost one restart.
+    macs: list[str] = Field(default_factory=list, max_length=router_lan.MAX_BYPASS)
 
 
 async def _throttle(
@@ -234,13 +250,19 @@ async def _router_item(
         "direct_forever": direct_on and device.direct_forever,
         "location": location,
         "locations": locations,
+        "lan": {
+            "supported": lan_supported(device),
+            "selected": len(device.lan_bypass or []),
+        },
         "applied": device.config_rev
         == device_revision(device, await revision_stamp(container, eligible), now),
     }
 
 
-async def _owned_device(uow: UnitOfWork, user: User, device_id: int) -> tuple[RouterDevice, Any]:
-    device = await uow.router_devices.get(device_id)
+async def _owned_device(
+    uow: UnitOfWork, user: User, device_id: int, *, lock: bool = False
+) -> tuple[RouterDevice, Any]:
+    device = await lock_device(uow, device_id) if lock else await uow.router_devices.get(device_id)
     sub = await uow.subscriptions.get(device.subscription_id) if device is not None else None
     if (
         device is None
@@ -409,5 +431,82 @@ async def set_location(
             detail=detail,
         )
         device.pinned_host_uuid = pinned_uuid
+        await uow.commit()
+    return {"ok": True}
+
+
+# --- «Устройства без VPN» -----------------------------------------------------------------
+
+
+@router.get("/{device_id}/lan")
+async def get_lan(
+    device_id: int,
+    user: User = Depends(cabinet_user),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    """Opening the block asks the router for its device list (on its next full cycle, up to
+    5 minutes); the page polls this while it stays open."""
+    await _throttle(
+        container,
+        "read",
+        str(user.id),
+        limit=_READS_PER_MINUTE,
+        window=60,
+        detail="Слишком много запросов — подождите минуту",
+    )
+    async with container.uow() as uow:
+        device, _sub = await _owned_device(uow, user, device_id)
+        eligible = await _eligible(uow)
+    if lan_supported(device):
+        await request_lan_scan(container, device.id)
+    view = lan_view(device, await lan_report(container, device.id))
+    view["applied"] = device.config_rev == device_revision(
+        device, await revision_stamp(container, eligible)
+    )
+    return view
+
+
+@router.put("/{device_id}/lan")
+async def set_lan(
+    device_id: int,
+    body: LanIn,
+    user: User = Depends(cabinet_user),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, Any]:
+    macs: list[str] = []
+    for raw in body.macs:
+        mac = router_lan.normalize_mac(raw)
+        if mac is None:
+            raise HTTPException(400, "Неверный адрес устройства")
+        macs.append(mac)
+    detail = "Слишком частые изменения — каждое сохранение ненадолго обрывает интернет дома"
+    report = await lan_report(container, device_id)  # used only once ownership is checked
+    async with container.uow() as uow:
+        device, sub = await _owned_device(uow, user, device_id, lock=True)
+        _require_live(sub)
+        if not lan_supported(device):
+            raise HTTPException(
+                409, "Функция появится, когда программа на роутере обновится — это произойдёт само"
+            )
+        known = {i["mac"] for i in (report or {}).get("items") or []}
+        known |= {e["mac"] for e in router_lan.entries(device.lan_bypass)}
+        if any(m not in known for m in macs):
+            raise HTTPException(400, "Устройство не найдено — обновите список")
+        selection = router_lan.select_bypass(macs, report, device.lan_bypass)
+        current = router_lan.entries(device.lan_bypass)
+        if {e["mac"] for e in selection} == {e["mac"] for e in current}:
+            return {"ok": True}  # nothing changed: a repeat must not restart Xray
+        await _throttle(
+            container, "lan", f"d{device_id}", limit=_LAN_PER_HOUR, window=_HOUR, detail=detail
+        )
+        await _throttle(
+            container,
+            "lan",
+            f"u{user.id}",
+            limit=_LAN_PER_HOUR * _USER_MULTIPLIER,
+            window=_HOUR,
+            detail=detail,
+        )
+        device.lan_bypass = selection or None
         await uow.commit()
     return {"ok": True}

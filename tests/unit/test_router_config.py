@@ -680,3 +680,81 @@ def test_substituted_server_is_scored_as_itself() -> None:
     nl = _host(uuid="bbbbbbbb-2", remark="NL", address="203.0.113.2")
     pick = select_subscription_outbounds(subs, assigned, preferred=[nl])
     assert pick.hosts == {"proxy-bbbbbbbb": "bbbbbbbb-2"}
+
+
+# --- «Устройства без VPN»: the source rule ------------------------------------------------
+
+_BLOCK_ADS = {"type": "field", "domain": ["geosite:category-ads"], "outboundTag": "block"}
+_RU_DIRECT = {"type": "field", "domain": ["domain:ru"], "outboundTag": "direct"}
+_LAN = ["192.168.1.20", "192.168.1.31"]
+
+
+def test_bypass_rule_sits_after_the_probes_and_before_every_template_rule() -> None:
+    template = RoutingTemplate(rules=(_BLOCK_ADS, _RU_DIRECT), fallback_tag="direct")
+    cfg = build_outbounds(
+        [_host()],
+        vless_uuid=VLESS_UUID,
+        subscription_active=True,
+        template=template,
+        bypass_sources=_LAN,
+    )
+    rules = cfg["routing"]["rules"]
+    first_client = next(i for i, r in enumerate(rules) if "inboundTag" not in r)
+    assert all("inboundTag" in r for r in rules[:first_client])  # cwtest-* rules first
+    assert rules[first_client] == {"type": "field", "source": _LAN, "outboundTag": "direct"}
+    # ...then the template, its block list included, then the balancer catch-all.
+    assert rules[first_client + 1 :] == [
+        _BLOCK_ADS,
+        _RU_DIRECT,
+        {"type": "field", "network": "tcp,udp", "balancerTag": "balancer"},
+    ]
+
+
+def test_bypass_rule_is_not_added_when_everything_is_direct_anyway() -> None:
+    plain = build_outbounds([_host()], vless_uuid=VLESS_UUID, subscription_active=True)
+    with_lan = build_outbounds(
+        [_host()], vless_uuid=VLESS_UUID, subscription_active=True, bypass_sources=_LAN
+    )
+    assert any(r.get("source") == _LAN for r in with_lan["routing"]["rules"])
+    assert config_etag(plain) != config_etag(with_lan)
+    # «Напрямую»: one direct rule, exactly as without picked devices.
+    direct = build_outbounds(
+        [_host()],
+        vless_uuid=VLESS_UUID,
+        subscription_active=True,
+        direct_mode=True,
+        bypass_sources=_LAN,
+    )
+    direct_plain = build_outbounds(
+        [_host()], vless_uuid=VLESS_UUID, subscription_active=True, direct_mode=True
+    )
+    assert direct == direct_plain
+    # No subscription: freedom only, nothing else.
+    off = build_outbounds(
+        [_host()], vless_uuid=VLESS_UUID, subscription_active=False, bypass_sources=_LAN
+    )
+    assert off["routing"] == {
+        "rules": [{"type": "field", "network": "tcp,udp", "outboundTag": "direct"}]
+    }
+
+
+def test_revision_moves_with_the_picked_addresses_only() -> None:
+    from src.application.services.router_config import config_revision
+
+    def rev(bypass: str = "") -> str:
+        return config_revision(
+            mode="auto",
+            pinned=None,
+            primary="p",
+            backup="b",
+            direct_on=False,
+            eligible_stamp="e",
+            bypass=bypass,
+        )
+
+    base = config_revision(
+        mode="auto", pinned=None, primary="p", backup="b", direct_on=False, eligible_stamp="e"
+    )
+    assert rev() == base  # no picked devices: the revision every router already has
+    assert rev("192.168.1.20") != base
+    assert rev("192.168.1.21") != rev("192.168.1.20")

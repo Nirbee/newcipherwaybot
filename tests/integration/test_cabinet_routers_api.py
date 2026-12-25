@@ -238,3 +238,145 @@ async def test_management_needs_an_active_subscription(
         f"/api/cabinet/routers/{device_id}/location", headers=tma, json={"host": None}
     )
     assert res.status_code == 403
+
+
+# --- «Устройства без VPN» ---------------------------------------------------------------
+# Placeholder MACs/addresses only.
+
+_TV = "02:00:00:00:00:01"
+_PC = "00:16:3e:00:00:02"
+
+
+async def _agent_v9_with_list(
+    http: httpx.AsyncClient, container: ApiTestContainer, device_id: int, token: str
+) -> None:
+    container.redis.store.pop(f"agent:hb:{device_id}", None)
+    await http.post(
+        "/api/agent/heartbeat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "diagnostics": {"agent_version": "9", "lan_ipv6": "on"},
+            "lan_devices": {
+                "source": "ndmc",
+                "router_ips": ["192.168.1.1"],
+                "items": [
+                    {"mac": _TV, "ip": "192.168.1.20", "active": True, "name": "<b>TV</b>"},
+                    {"mac": _PC, "ip": "192.168.1.30", "active": False, "name": "PC"},
+                ],
+            },
+        },
+    )
+
+
+async def test_lan_block_asks_the_router_and_lists_its_devices(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    device_id, token = await _device(http, container)
+    tma = _tma_headers(tg_id=TG_OWNER)
+    url = f"/api/cabinet/routers/{device_id}/lan"
+
+    # An old agent: the block only says it will come with the update; nothing is asked for.
+    old = (await http.get(url, headers=tma)).json()
+    assert old["supported"] is False and old["items"] == []
+    assert f"agent:lanwant:{device_id}" not in container.redis.store
+    item = (await http.get("/api/cabinet/routers", headers=tma)).json()["items"][0]
+    assert item["lan"] == {"supported": False, "selected": 0}
+
+    container.redis.store.pop(f"agent:hb:{device_id}", None)
+    await http.post(
+        "/api/agent/heartbeat",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"diagnostics": {"agent_version": "9"}},
+    )
+    first = (await http.get(url, headers=tma)).json()
+    assert first["supported"] is True and first["items"] == []  # asked, list not here yet
+    assert container.redis.store[f"agent:lanwant:{device_id}"] == "1"
+
+    await _agent_v9_with_list(http, container, device_id, token)
+    got = (await http.get(url, headers=tma)).json()
+    assert got["ipv6"] is True and got["listed_at"]
+    assert got["items"] == [
+        {
+            "mac": _TV,
+            "name": "<b>TV</b>",  # plain text; the pages render it as text
+            "ip": "192.168.1.20",
+            "online": True,
+            "random_mac": True,
+            "selected": False,
+        },
+        {
+            "mac": _PC,
+            "name": "PC",
+            "ip": "192.168.1.30",
+            "online": False,
+            "random_mac": False,
+            "selected": False,
+        },
+    ]
+
+
+async def test_lan_save_validates_applies_once_and_is_limited(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    device_id, token = await _device(http, container)
+    tma = _tma_headers(tg_id=TG_OWNER)
+    url = f"/api/cabinet/routers/{device_id}/lan"
+    await http.get(url, headers=tma)
+    await _agent_v9_with_list(http, container, device_id, token)  # supported only from here on
+    await http.get(url, headers=tma)
+    await _agent_v9_with_list(http, container, device_id, token)
+
+    assert (await http.put(url, headers=tma, json={"macs": ["nope"]})).status_code == 400
+    unknown = await http.put(url, headers=tma, json={"macs": ["00:16:3e:00:00:99"]})
+    assert unknown.status_code == 400
+    too_many = await http.put(url, headers=tma, json={"macs": [_TV] * 17})
+    assert too_many.status_code == 422
+
+    res = await http.put(url, headers=tma, json={"macs": [_TV, _PC]})
+    assert res.status_code == 200
+    view = (await http.get(url, headers=tma)).json()
+    assert [i["selected"] for i in view["items"]] == [True, True]
+    assert view["applied"] is False  # the router hasn't taken it yet
+    item = (await http.get("/api/cabinet/routers", headers=tma)).json()["items"][0]
+    assert item["lan"]["selected"] == 2 and item["applied"] is False
+
+    cfg = await http.get("/api/agent/config", headers={"Authorization": f"Bearer {token}"})
+    rule = [r for r in cfg.json()["routing"]["rules"] if "source" in r]
+    assert rule == [
+        {"type": "field", "source": ["192.168.1.20", "192.168.1.30"], "outboundTag": "direct"}
+    ]
+    assert (await http.get(url, headers=tma)).json()["applied"] is True
+
+    # The same selection again (any order): nothing to restart, no allowance spent.
+    _clear_limits(container)
+    for _ in range(12):
+        assert (await http.put(url, headers=tma, json={"macs": [_PC, _TV]})).status_code == 200
+    # Real changes: ten an hour.
+    for macs in ([_TV], [_TV, _PC]) * 5:
+        assert (await http.put(url, headers=tma, json={"macs": macs})).status_code == 200
+    over = await http.put(url, headers=tma, json={"macs": []})
+    assert over.status_code == 429
+
+
+async def test_lan_is_only_for_the_owner_with_an_active_subscription(
+    client: tuple[httpx.AsyncClient, ApiTestContainer],
+) -> None:
+    http, container = client
+    device_id, token = await _device(http, container)
+    await _agent_v9_with_list(http, container, device_id, token)
+    stranger = _tma_headers(tg_id=TG_OTHER)
+    await http.get("/api/cabinet/routers", headers=stranger)
+    url = f"/api/cabinet/routers/{device_id}/lan"
+    assert (await http.get(url, headers=stranger)).status_code == 404
+    assert (await http.put(url, headers=stranger, json={"macs": []})).status_code == 404
+    assert f"agent:lanwant:{device_id}" not in container.redis.store
+
+    async with container.uow() as uow:
+        device = await uow.router_devices.get(device_id)
+        sub = await uow.subscriptions.get(device.subscription_id)
+        sub.expire_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
+        await uow.commit()
+    res = await http.put(url, headers=_tma_headers(tg_id=TG_OWNER), json={"macs": [_TV]})
+    assert res.status_code == 403

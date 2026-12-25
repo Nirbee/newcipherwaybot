@@ -23,6 +23,9 @@ DEFAULT_RULES: tuple[tuple[str, bool, int], ...] = (
     ("/api/cabinet/support/photo", False, 11 * MB),
     ("/api/app/v1/telemetry", False, 512 * KB),  # DevVersion reports (MAX_REPORT_BYTES)
     ("/api/app/v1/", True, 16 * KB),
+    # Router agent: heartbeat (diagnostics <= 16 KB, 64 LAN devices, game pulse) and the install
+    # report (60 log lines) are a few dozen KB at most.
+    ("/api/agent/", True, 256 * KB),
 )
 
 
